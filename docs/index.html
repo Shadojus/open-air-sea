@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>OPEN-AIR-SEA // Airspace &amp; Maritime Radar</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <h1>OPEN-AIR-SEA <span class="brand-sep">//</span> <span class="brand-sub">AIRSPACE &amp; MARITIME RADAR</span></h1>
+      </div>
+      <div class="status-strip">
+        <span id="source-badge" class="badge badge-seed" title="Aircraft telemetry source">SEED</span>
+        <span id="counts-readout" class="readout-pill">AC: -- · BUOY: -- · TIDE: --</span>
+        <span id="utc-clock" class="readout-pill clock">--:--:-- UTC</span>
+      </div>
+    </header>
+
+    <section class="toolbar" aria-label="Radar controls">
+      <div class="control-group">
+        <label for="input-lat">LAT</label>
+        <input id="input-lat" type="number" step="0.01" min="-85" max="85" value="40.65">
+        <label for="input-lng">LNG</label>
+        <input id="input-lng" type="number" step="0.01" min="-180" max="180" value="-73.50">
+        <button id="btn-set-center" class="btn btn-primary" type="button">SET</button>
+        <button id="btn-fetch-live" class="btn btn-accent" type="button" title="Fetch live ADS-B traffic from api.adsb.lol (100 NM radius)">FETCH LIVE</button>
+      </div>
+
+      <div class="control-group">
+        <label for="select-range">RANGE</label>
+        <select id="select-range">
+          <option value="100">100 NM</option>
+          <option value="200" selected>200 NM</option>
+          <option value="350">350 NM</option>
+          <option value="600">600 NM</option>
+        </select>
+      </div>
+
+      <div class="control-group presets" aria-label="Sector presets">
+        <span class="group-label">SECTOR</span>
+        <button type="button" class="btn btn-chip" data-preset="40.65,-73.50">NY BIGHT</button>
+        <button type="button" class="btn btn-chip" data-preset="47.60,-122.40">SEATTLE</button>
+        <button type="button" class="btn btn-chip" data-preset="33.80,-118.40">SOCAL</button>
+        <button type="button" class="btn btn-chip" data-preset="61.20,-149.90">ANCHORAGE</button>
+        <button type="button" class="btn btn-chip" data-preset="21.30,-157.85">HONOLULU</button>
+      </div>
+
+      <div class="control-group toggles">
+        <label class="toggle"><input id="toggle-aircraft" type="checkbox" checked><span>AIRCRAFT</span></label>
+        <label class="toggle"><input id="toggle-buoys" type="checkbox" checked><span>BUOYS</span></label>
+        <label class="toggle"><input id="toggle-tides" type="checkbox" checked><span>TIDES</span></label>
+        <label class="toggle"><input id="toggle-labels" type="checkbox" checked><span>LABELS</span></label>
+      </div>
+    </section>
+
+    <main class="workspace">
+      <section class="panel radar-panel" aria-label="Radar scope">
+        <div class="panel-header">
+          <div class="panel-title">RADAR SCOPE <span id="center-readout" class="muted">40.650°N 73.500°W · 200 NM</span></div>
+          <div id="cursor-readout" class="panel-meta">CLICK MAP TO RE-CENTER · CLICK TARGET TO INSPECT</div>
+        </div>
+        <div class="radar-stage">
+          <canvas id="radar-canvas" aria-label="Equirectangular airspace and maritime radar"></canvas>
+        </div>
+        <div class="radar-legend">
+          <span class="legend-item"><span class="sym sym-ac"></span>AIRCRAFT (ROTATED BY TRACK · VECTOR ∝ GS)</span>
+          <span class="legend-item"><span class="sym sym-buoy"></span>NDBC BUOY (RADIUS ∝ WAVE HEIGHT)</span>
+          <span class="legend-item"><span class="sym sym-tide"></span>CO-OPS TIDE STATION</span>
+        </div>
+        <div id="inspector-bar" class="inspector-bar">
+          <span class="muted">NO TARGET SELECTED — CLICK ANY AIRCRAFT, BUOY, OR TIDE STATION ON SCOPE OR LIST</span>
+        </div>
+      </section>
+
+      <aside class="side-column">
+        <section class="panel tide-panel" aria-label="Harmonic tide panel">
+          <div class="panel-header">
+            <div class="panel-title">48H HARMONIC TIDE <span class="muted">M2 (12.4206H)</span></div>
+            <button id="btn-nearest-tide" class="btn btn-mini" type="button">NEAREST</button>
+          </div>
+          <div class="tide-controls">
+            <select id="select-tide-station" aria-label="Select coastal tide station"></select>
+            <div id="tide-now-readout" class="tide-now">-- m</div>
+          </div>
+          <div class="tide-chart-wrap">
+            <svg id="tide-svg" viewBox="0 0 460 190" preserveAspectRatio="xMidYMid meet" role="img" aria-label="48 hour harmonic tide curve"></svg>
+          </div>
+          <div id="tide-extrema" class="tide-extrema"></div>
+        </section>
+
+        <section class="panel contacts-panel" aria-label="Nearby contacts">
+          <div class="panel-header">
+            <div class="tab-bar" role="tablist">
+              <button id="tab-aircraft" class="tab active" type="button" role="tab" aria-selected="true">AIRCRAFT (<span id="tab-ac-count">0</span>)</button>
+              <button id="tab-buoys" class="tab" type="button" role="tab" aria-selected="false">BUOYS (<span id="tab-buoy-count">0</span>)</button>
+            </div>
+            <span id="fetch-status" class="panel-meta">INITIALIZING...</span>
+          </div>
+          <div id="contacts-list" class="contacts-list"></div>
+        </section>
+      </aside>
+    </main>
+
+    <footer class="footer">
+      <span>DATA ATTRIBUTION: <strong>ADSB.lol</strong> (ODbL) · <strong>NOAA NDBC &amp; CO-OPS</strong> (Public Domain)</span>
+      <span>@shadojus/open-air-sea · Zero-dependency dark-instrument telemetry</span>
+    </footer>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

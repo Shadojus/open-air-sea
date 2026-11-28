@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "sources": [
+    {
+      "id": "adsb-lol",
+      "name": "ADSB.lol Open API",
+      "url": "https://api.adsb.lol/v2/point/{lat}/{lon}/{radiusNm}",
+      "host": "api.adsb.lol",
+      "license": "ODbL-1.0",
+      "licenseUrl": "https://opendatacommons.org/licenses/odbl/1-0/",
+      "attribution": "ADSB.lol community ADS-B data (ODbL)",
+      "fields": ["hex", "flight", "altBaroFt", "groundSpeedKt", "trackDeg", "verticalRateFpm", "squawk", "category"]
+    },
+    {
+      "id": "noaa-ndbc",
+      "name": "NOAA NDBC Realtime2",
+      "url": "https://www.ndbc.noaa.gov/data/realtime2/{stationId}.txt",
+      "host": "www.ndbc.noaa.gov",
+      "license": "Public Domain",
+      "licenseUrl": "https://www.ndbc.noaa.gov/disclaimer.shtml",
+      "attribution": "NOAA National Data Buoy Center",
+      "fields": ["waveHeightM", "dominantPeriodSec", "waterTempC", "windSpeedKts", "pressureHpa"]
+    },
+    {
+      "id": "noaa-coops",
+      "name": "NOAA CO-OPS Tides & Currents",
+      "url": "https://api.tidesandcurrents.noaa.gov/api/prod/datagetter?station={stationId}&product=predictions&datum=MLLW&interval=hilo&units=metric&time_zone=gmt&format=json&begin_date={yyyymmdd}&range=48",
+      "host": "api.tidesandcurrents.noaa.gov",
+      "license": "Public Domain",
+      "licenseUrl": "https://tidesandcurrents.noaa.gov/disclaimers.html",
+      "attribution": "NOAA CO-OPS",
+      "fields": ["time", "type", "heightM"]
+    }
+  ]
+}

@@ -1,0 +1,20 @@
+{
+  "name": "@shadojus/open-air-sea",
+  "version": "0.1.0",
+  "description": "Zero-dependency ADS-B aircraft transponders (ADSB.lol), NOAA NDBC wave buoys and harmonic tides: library, REST API, CLI and MCP server.",
+  "type": "module",
+  "main": "src/index.mjs",
+  "types": "src/index.d.ts",
+  "exports": { ".": { "types": "./src/index.d.ts", "default": "./src/index.mjs" }, "./server": "./src/server.mjs", "./mcp": "./src/mcp.mjs" },
+  "bin": { "open-air-sea": "src/cli.mjs", "open-air-sea-mcp": "src/mcp.mjs" },
+  "files": ["src", "data/seed.json", "data/SOURCES.json", "tools", "README.md", "LICENSE"],
+  "scripts": {
+    "test": "node --test test/contract.test.mjs",
+    "start": "node src/server.mjs",
+    "build-data": "node tools/build-data.mjs"
+  },
+  "engines": { "node": ">=22.5" },
+  "keywords": ["adsb", "aircraft", "ndbc", "buoy", "tides", "noaa", "mcp", "waves"],
+  "license": "MIT",
+  "dependencies": {}
+}
