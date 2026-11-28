@@ -10,9 +10,15 @@ Usage:
   open-air-sea tides <lat> <lng> [--radius-km 300] [--limit 10]
   open-air-sea tide <stationId> [--live]
   open-air-sea serve [--port 8787]
+  open-air-sea --mcp
 `;
 
 export async function run(argv, out = console.log) {
+  if (argv.includes('--mcp') || argv[0] === 'mcp') {
+    const { serveStdio } = await import('./mcp.mjs');
+    serveStdio();
+    return undefined;
+  }
   const pos = [], flags = {};
   for (let i = 0; i < argv.length; i++) {
     if (argv[i].startsWith('--')) {
