@@ -21,24 +21,27 @@ export function haversineKm(lat1, lng1, lat2, lng2) {
 }
 
 function num(v, name, min, max) {
-  const n = typeof v === 'string' && v.trim() === '' ? NaN : Number(v);
+  if (v === null || v === undefined || typeof v === 'boolean' || String(v).trim() === '') {
+    throw new RangeError(`${name} must be a number in [${min}, ${max}]`);
+  }
+  const n = Number(v);
   if (!Number.isFinite(n) || n < min || n > max) throw new RangeError(`${name} must be a number in [${min}, ${max}]`);
   return n;
 }
 const checkLatLng = (lat, lng) => [num(lat, 'lat', -90, 90), num(lng, 'lng', -180, 180)];
 
 /** HTTPS + host-allowlist guarded fetch with timeout and size cap. Returns response text. */
-export async function safeFetchText(url, { fetchImpl = globalThis.fetch, timeoutMs = 8000 } = {}) {
+export async function safeFetchText(url, { fetchImpl = globalThis.fetch, timeoutMs = 15000, headers = {} } = {}) {
   const u = new URL(url);
   if (u.protocol !== 'https:') throw new Error('only https is allowed');
   if (!ALLOWED_HOSTS.includes(u.hostname)) throw new Error(`host not allowlisted: ${u.hostname}`);
   if (typeof fetchImpl !== 'function') throw new Error('no fetch implementation available');
   const res = await fetchImpl(u.toString(), {
     signal: AbortSignal.timeout(timeoutMs),
-    headers: { 'user-agent': 'open-air-sea/0.1 (+https://github.com/shadojus/open-air-sea)', accept: '*/*' },
+    headers: { 'user-agent': 'open-air-sea/0.1 (+https://github.com/shadojus/open-air-sea)', accept: '*/*', ...headers },
     redirect: 'error',
   });
-  if (!res.ok) throw new Error(`upstream HTTP ${res.status}`);
+  if (!res.ok && res.status !== 206) throw new Error(`upstream HTTP ${res.status}`);
   const text = await res.text();
   if (text.length > MAX_BYTES) throw new Error('upstream response too large');
   return text;
@@ -74,27 +77,45 @@ export function parseAdsbLol(json, origin) {
 
 const NDBC_MISSING = (s) => s === undefined || s === 'MM' || s === '' || !Number.isFinite(Number(s));
 
-/** Parse the first (latest) row of an NDBC realtime2 `.txt` table. */
+/** Parse up to the first 20 data rows (newest first) of an NDBC realtime2 `.txt` table, picking the newest non-MM value per field. */
 export function parseNdbc(text) {
   const lines = String(text).split(/\r?\n/).filter((l) => l.trim());
   const hi = lines.findIndex((l) => /^#\s*YY\s+MM\s+DD/.test(l));
   if (hi < 0) throw new Error('NDBC header not found');
   const cols = lines[hi].replace(/^#/, '').trim().split(/\s+/);
-  const row = lines.slice(hi + 1).find((l) => !l.startsWith('#'));
-  if (!row) throw new Error('NDBC has no data rows');
-  const v = row.trim().split(/\s+/);
-  const get = (k) => { const i = cols.indexOf(k); return i < 0 || NDBC_MISSING(v[i]) ? null : Number(v[i]); };
+  const colIdx = Object.fromEntries(cols.map((c, i) => [c, i]));
+  const dataRows = [];
+  for (let i = hi + 1; i < lines.length && dataRows.length < 20; i++) {
+    const line = lines[i].trim();
+    if (!line || line.startsWith('#')) continue;
+    const parts = line.split(/\s+/);
+    if (parts.length < 5) continue;
+    dataRows.push(parts);
+  }
+  if (dataRows.length === 0) throw new Error('NDBC has no data rows');
+
+  const first = dataRows[0];
+  let year = Number(first[0]);
+  if (year < 100) year += 2000;
+  const observedAt = `${year}-${first[1]}-${first[2]}T${first[3]}:${first[4]}:00Z`;
+
+  const newest = (k) => {
+    const idx = colIdx[k];
+    if (idx === undefined) return null;
+    for (const row of dataRows) {
+      if (idx < row.length && !NDBC_MISSING(row[idx])) return Number(row[idx]);
+    }
+    return null;
+  };
   const r = (x, d = 1) => (x === null ? null : +x.toFixed(d));
-  let year = Number(v[0]); if (year < 100) year += 2000;
-  const observedAt = `${year}-${v[1]}-${v[2]}T${v[3]}:${v[4]}:00Z`;
-  const wspd = get('WSPD');
+  const wspd = newest('WSPD');
   return {
     observedAt,
-    waveHeightM: get('WVHT'),
-    dominantPeriodSec: get('DPD'),
-    waterTempC: get('WTMP'),
+    waveHeightM: newest('WVHT'),
+    dominantPeriodSec: newest('DPD'),
+    waterTempC: newest('WTMP'),
     windSpeedKts: wspd === null ? null : r(wspd * 1.943844),
-    pressureHpa: get('PRES'),
+    pressureHpa: newest('PRES'),
   };
 }
 
@@ -136,21 +157,35 @@ export function tideExtremes(station, startEpochSeconds, hours = 48) {
 
 // ---------- core API ----------
 
-export async function aircraftNear(lat, lng, { radiusNm = 50, live = false, fetchImpl } = {}) {
+function attachLiveMeta(arr, { isLive, fallback, liveError }) {
+  Object.defineProperties(arr, {
+    isLive: { value: isLive, enumerable: false, configurable: true },
+    fallback: { value: fallback, enumerable: false, configurable: true },
+    liveError: { value: liveError, enumerable: false, configurable: true },
+  });
+  return arr;
+}
+
+export async function aircraftNear(lat, lng, { radiusNm = 50, live = false, fetchImpl, timeoutMs = 15000 } = {}) {
   [lat, lng] = checkLatLng(lat, lng);
   radiusNm = num(radiusNm, 'radiusNm', 1, 250);
+  let liveError = null;
   if (live) {
     try {
       const url = `https://api.adsb.lol/v2/point/${lat}/${lng}/${Math.round(radiusNm)}`;
-      const json = JSON.parse(await safeFetchText(url, { fetchImpl }));
-      return parseAdsbLol(json, [lat, lng]).map((a) => ({ ...a, source: 'adsb-lol' }))
+      const json = JSON.parse(await safeFetchText(url, { fetchImpl, timeoutMs }));
+      const rows = parseAdsbLol(json, [lat, lng]).map((a) => ({ ...a, source: 'adsb-lol' }))
         .sort((a, b) => a.distanceNm - b.distanceNm);
-    } catch { /* fall through to seed */ }
+      return attachLiveMeta(rows, { isLive: true, fallback: false, liveError: null });
+    } catch (err) {
+      liveError = err instanceof Error ? err.message : String(err);
+    }
   }
-  return seed.aircraft
+  const rows = seed.aircraft
     .map((a) => ({ ...a, onGround: a.altBaroFt === 0, distanceNm: +(haversineKm(lat, lng, a.lat, a.lng) / KM_PER_NM).toFixed(1), source: 'seed' }))
     .filter((a) => a.distanceNm <= radiusNm)
     .sort((a, b) => a.distanceNm - b.distanceNm);
+  return attachLiveMeta(rows, { isLive: false, fallback: Boolean(live), liveError });
 }
 
 function nearest(list, lat, lng, radiusKm, limit) {
@@ -174,32 +209,81 @@ export function tideStationsNear(lat, lng, { radiusKm = 300, limit = 10 } = {}) 
 
 const idOk = (id) => /^[A-Za-z0-9]{3,10}$/.test(String(id));
 
-export async function getBuoyObservation(stationId, { live = false, fetchImpl } = {}) {
+export async function getBuoyObservation(stationId, { live = false, fetchImpl, timeoutMs = 15000 } = {}) {
   if (!idOk(stationId)) throw new RangeError('invalid stationId');
   const id = String(stationId).toUpperCase();
   const st = seed.buoys.find((b) => b.id.toUpperCase() === id);
+  let liveError = null;
   if (live) {
     try {
-      const text = await safeFetchText(`https://www.ndbc.noaa.gov/data/realtime2/${id}.txt`, { fetchImpl });
-      return { id, name: st?.name ?? null, lat: st?.lat ?? null, lng: st?.lng ?? null, source: 'noaa-ndbc', ...parseNdbc(text) };
-    } catch { /* fall through to seed */ }
+      const text = await safeFetchText(`https://www.ndbc.noaa.gov/data/realtime2/${id}.txt`, {
+        fetchImpl,
+        timeoutMs,
+        headers: { Range: 'bytes=0-16384' },
+      });
+      return {
+        id,
+        name: st?.name ?? null,
+        lat: st?.lat ?? null,
+        lng: st?.lng ?? null,
+        source: 'noaa-ndbc',
+        isLive: true,
+        fallback: false,
+        liveError: null,
+        ...parseNdbc(text),
+      };
+    } catch (err) {
+      liveError = err instanceof Error ? err.message : String(err);
+    }
   }
   if (!st) return null;
-  return { id: st.id, name: st.name, lat: st.lat, lng: st.lng, source: 'seed', observedAt: null, ...st.observation };
+  return {
+    id: st.id,
+    name: st.name,
+    lat: st.lat,
+    lng: st.lng,
+    source: 'seed',
+    isLive: false,
+    fallback: Boolean(live),
+    liveError,
+    observedAt: null,
+    ...st.observation,
+  };
 }
 
-export async function getTidePredictions(stationId, { live = false, fetchImpl, now = Date.now() } = {}) {
+export async function getTidePredictions(stationId, { live = false, fetchImpl, now = Date.now(), timeoutMs = 15000 } = {}) {
   if (!idOk(stationId)) throw new RangeError('invalid stationId');
   const id = String(stationId);
   const st = seed.tideStations.find((s) => s.id === id);
+  let liveError = null;
   if (live) {
     try {
       const begin = new Date(now).toISOString().slice(0, 10).replace(/-/g, '');
       const url = `https://api.tidesandcurrents.noaa.gov/api/prod/datagetter?station=${id}&product=predictions&datum=MLLW&interval=hilo&units=metric&time_zone=gmt&format=json&begin_date=${begin}&range=48`;
-      const predictions = parseCoops(JSON.parse(await safeFetchText(url, { fetchImpl })));
-      return { id, name: st?.name ?? null, source: 'noaa-coops', datum: 'MLLW', predictions };
-    } catch { /* fall through to seed */ }
+      const predictions = parseCoops(JSON.parse(await safeFetchText(url, { fetchImpl, timeoutMs })));
+      return {
+        id,
+        name: st?.name ?? null,
+        source: 'noaa-coops',
+        isLive: true,
+        fallback: false,
+        liveError: null,
+        datum: 'MLLW',
+        predictions,
+      };
+    } catch (err) {
+      liveError = err instanceof Error ? err.message : String(err);
+    }
   }
   if (!st) return null;
-  return { id, name: st.name, source: 'seed', datum: 'MSL (harmonic M2 approximation)', predictions: tideExtremes(st, Math.floor(now / 1000), 48) };
+  return {
+    id,
+    name: st.name,
+    source: 'seed',
+    isLive: false,
+    fallback: Boolean(live),
+    liveError,
+    datum: 'MSL (harmonic M2 approximation)',
+    predictions: tideExtremes(st, Math.floor(now / 1000), 48),
+  };
 }

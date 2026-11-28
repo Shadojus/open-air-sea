@@ -14,7 +14,7 @@
         <h1>OPEN-AIR-SEA <span class="brand-sep">//</span> <span class="brand-sub">AIRSPACE &amp; MARITIME RADAR</span></h1>
       </div>
       <div class="status-strip">
-        <span id="source-badge" class="badge badge-seed" title="Aircraft telemetry source">SEED</span>
+        <span id="source-badge" class="badge badge-seed" title="Aircraft telemetry source">SEED SNAPSHOT · USE CLI/REST FOR LIVE ADS-B</span>
         <span id="counts-readout" class="readout-pill">AC: -- · BUOY: -- · TIDE: --</span>
         <span id="utc-clock" class="readout-pill clock">--:--:-- UTC</span>
       </div>
@@ -27,7 +27,7 @@
         <label for="input-lng">LNG</label>
         <input id="input-lng" type="number" step="0.01" min="-180" max="180" value="-73.50">
         <button id="btn-set-center" class="btn btn-primary" type="button">SET</button>
-        <button id="btn-fetch-live" class="btn btn-accent" type="button" title="Fetch live ADS-B traffic from api.adsb.lol (100 NM radius)">FETCH LIVE</button>
+        <button id="btn-fetch-live" class="btn btn-accent" type="button" title="Fetch live ADS-B via local REST API when ?api=http://127.0.0.1:8787 is provided">FETCH LIVE</button>
       </div>
 
       <div class="control-group">

@@ -31,9 +31,9 @@ _NDBC_HEADER_RE = re.compile(r"^#\s*YY\s+MM\s+DD\b")
 def _default_seed_candidates() -> Tuple[Path, ...]:
     here = Path(__file__).resolve().parent
     return (
-        here.parent.parent / "data" / "seed.json",
-        here / "data" / "seed.json",
         here / "seed.json",
+        here / "data" / "seed.json",
+        here.parent.parent / "data" / "seed.json",
         here.parent / "data" / "seed.json",
     )
 
@@ -61,6 +61,10 @@ def load_seed(data_path: Optional[Union[str, Path]] = None) -> Dict[str, Any]:
 
 
 def _validate_lat_lng(lat: float, lng: float) -> Tuple[float, float]:
+    if lat is None or isinstance(lat, bool) or (isinstance(lat, str) and lat.strip() == ""):
+        raise ValueError("lat must be a finite number in [-90, 90]")
+    if lng is None or isinstance(lng, bool) or (isinstance(lng, str) and lng.strip() == ""):
+        raise ValueError("lng must be a finite number in [-180, 180]")
     lat_f = float(lat)
     lng_f = float(lng)
     if not math.isfinite(lat_f) or lat_f < -90.0 or lat_f > 90.0:
@@ -82,24 +86,35 @@ def haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
     return EARTH_RADIUS_KM * 2.0 * math.asin(min(1.0, math.sqrt(a)))
 
 
-def _default_fetch(url: str, timeout: float = 8.0) -> Any:
+def _default_fetch_text(
+    url: str,
+    timeout: float = 15.0,
+    headers: Optional[Dict[str, str]] = None,
+) -> str:
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme != "https":
         raise ValueError("Only https URLs are allowed")
     if parsed.hostname not in ALLOWED_HOSTS:
         raise ValueError(f"Host not allowlisted: {parsed.hostname}")
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": "shadojus-air-sea/0.1 (+https://github.com/shadojus/open-air-sea)",
-            "Accept": "application/json, text/plain, */*",
-        },
-    )
+    req_headers = {
+        "User-Agent": "shadojus-air-sea/0.1 (+https://github.com/shadojus/open-air-sea)",
+        "Accept": "application/json, text/plain, */*",
+    }
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, headers=req_headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
+        status = getattr(resp, "status", 200)
+        if status not in (200, 206):
+            raise ValueError(f"Upstream HTTP {status}")
         raw = resp.read(MAX_RESPONSE_BYTES + 1)
         if len(raw) > MAX_RESPONSE_BYTES:
             raise ValueError("Upstream response exceeds maximum allowed size")
-        return json.loads(raw.decode("utf-8"))
+        return raw.decode("utf-8", errors="replace")
+
+
+def _default_fetch(url: str, timeout: float = 15.0) -> Any:
+    return json.loads(_default_fetch_text(url, timeout=timeout))
 
 
 def _invoke_fetch(fetch: Optional[Callable[[str], Any]], url: str) -> Any:
@@ -282,7 +297,7 @@ def _parse_ndbc_float(token: Optional[str]) -> Optional[float]:
 
 
 def parse_ndbc(text: str) -> Dict[str, Any]:
-    """Parse the first (latest) data row of an NDBC realtime2 whitespace table."""
+    """Parse up to the first 20 data rows (newest first) of an NDBC realtime2 table, picking newest non-MM per field."""
     lines = [line for line in str(text).splitlines() if line.strip()]
     header_idx = -1
     for idx, line in enumerate(lines):
@@ -293,41 +308,201 @@ def parse_ndbc(text: str) -> Dict[str, Any]:
         raise ValueError("NDBC header line not found")
 
     cols = lines[header_idx].lstrip("#").strip().split()
-    data_row: Optional[str] = None
-    for line in lines[header_idx + 1 :]:
-        if not line.lstrip().startswith("#"):
-            data_row = line
-            break
-    if data_row is None:
-        raise ValueError("NDBC table contains no data rows")
-
-    values = data_row.strip().split()
     col_index = {name: i for i, name in enumerate(cols)}
 
-    def get_col(name: str) -> Optional[float]:
-        idx = col_index.get(name)
-        if idx is None or idx >= len(values):
-            return None
-        return _parse_ndbc_float(values[idx])
+    data_rows: List[List[str]] = []
+    for line in lines[header_idx + 1 :]:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        parts = stripped.split()
+        if len(parts) < 5:
+            continue
+        data_rows.append(parts)
+        if len(data_rows) >= 20:
+            break
+    if not data_rows:
+        raise ValueError("NDBC table contains no data rows")
 
+    first = data_rows[0]
     observed_at: Optional[str] = None
-    if len(values) >= 5:
-        try:
-            year = int(values[0])
-            if year < 100:
-                year += 2000
-            observed_at = f"{year:04d}-{values[1]}-{values[2]}T{values[3]}:{values[4]}:00Z"
-        except ValueError:
-            observed_at = None
+    try:
+        year = int(first[0])
+        if year < 100:
+            year += 2000
+        observed_at = f"{year:04d}-{first[1]}-{first[2]}T{first[3]}:{first[4]}:00Z"
+    except ValueError:
+        observed_at = None
 
-    wspd = get_col("WSPD")
+    def newest_col(name: str) -> Optional[float]:
+        idx = col_index.get(name)
+        if idx is None:
+            return None
+        for row in data_rows:
+            if idx < len(row):
+                val = _parse_ndbc_float(row[idx])
+                if val is not None:
+                    return val
+        return None
+
+    wspd = newest_col("WSPD")
     return {
         "observedAt": observed_at,
-        "waveHeightM": get_col("WVHT"),
-        "dominantPeriodSec": get_col("DPD"),
-        "waterTempC": get_col("WTMP"),
+        "waveHeightM": newest_col("WVHT"),
+        "dominantPeriodSec": newest_col("DPD"),
+        "waterTempC": newest_col("WTMP"),
         "windSpeedKts": None if wspd is None else round(wspd * KNOTS_PER_MPS, 1),
-        "pressureHpa": get_col("PRES"),
+        "pressureHpa": newest_col("PRES"),
+    }
+
+
+def parse_coops(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Parse NOAA CO-OPS hilo predictions JSON into normalized extremes."""
+    if not isinstance(payload, dict):
+        raise ValueError("CO-OPS payload must be a dict")
+    if payload.get("error"):
+        err = payload["error"]
+        msg = err.get("message") if isinstance(err, dict) else str(err)
+        raise ValueError(msg or "CO-OPS error")
+    preds = payload.get("predictions")
+    if not isinstance(preds, list):
+        return []
+    out: List[Dict[str, Any]] = []
+    for p in preds:
+        if not isinstance(p, dict):
+            continue
+        try:
+            height = round(float(p["v"]), 3)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not math.isfinite(height):
+            continue
+        t_str = str(p.get("t", "")).replace(" ", "T")
+        out.append(
+            {
+                "time": f"{t_str}:00Z",
+                "type": "H" if p.get("type") == "H" else "L",
+                "heightM": height,
+            }
+        )
+    return out
+
+
+_STATION_ID_RE = re.compile(r"^[A-Za-z0-9]{3,10}$")
+
+
+def get_buoy_observation(
+    station_id: str,
+    live: bool = False,
+    fetch: Optional[Callable[[str], Any]] = None,
+    data_path: Optional[Union[str, Path]] = None,
+    timeout: float = 15.0,
+) -> Optional[Dict[str, Any]]:
+    """Return latest observation for an NDBC buoy (live Range fetch with seed fallback)."""
+    sid = str(station_id).strip()
+    if not _STATION_ID_RE.match(sid):
+        raise ValueError("invalid stationId")
+    sid_up = sid.upper()
+    seed = load_seed(data_path)
+    st = next((b for b in seed.get("buoys", []) if str(b.get("id", "")).upper() == sid_up), None)
+
+    live_error: Optional[str] = None
+    if live:
+        url = f"https://www.ndbc.noaa.gov/data/realtime2/{sid_up}.txt"
+        try:
+            if fetch is None:
+                text = _default_fetch_text(url, timeout=timeout, headers={"Range": "bytes=0-16384"})
+            else:
+                res = fetch(url)
+                if isinstance(res, (bytes, bytearray)):
+                    text = res.decode("utf-8", errors="replace")
+                elif hasattr(res, "read") and callable(res.read):
+                    raw = res.read()
+                    text = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+                else:
+                    text = str(res)
+            obs = parse_ndbc(text)
+            return {
+                "id": sid_up,
+                "name": st.get("name") if st else None,
+                "lat": st.get("lat") if st else None,
+                "lng": st.get("lng") if st else None,
+                "source": "noaa-ndbc",
+                "isLive": True,
+                "fallback": False,
+                "liveError": None,
+                **obs,
+            }
+        except Exception as exc:
+            live_error = str(exc)
+
+    if st is None:
+        return None
+    return {
+        "id": st["id"],
+        "name": st["name"],
+        "lat": st["lat"],
+        "lng": st["lng"],
+        "source": "seed",
+        "isLive": False,
+        "fallback": bool(live),
+        "liveError": live_error,
+        "observedAt": None,
+        **(st.get("observation") or {}),
+    }
+
+
+def get_tide_predictions(
+    station_id: str,
+    live: bool = False,
+    fetch: Optional[Callable[[str], Any]] = None,
+    now: Optional[float] = None,
+    data_path: Optional[Union[str, Path]] = None,
+    timeout: float = 15.0,
+) -> Optional[Dict[str, Any]]:
+    """Return 48h high/low tide predictions (live NOAA CO-OPS with harmonic M2 fallback)."""
+    sid = str(station_id).strip()
+    if not _STATION_ID_RE.match(sid):
+        raise ValueError("invalid stationId")
+    seed = load_seed(data_path)
+    st = next((s for s in seed.get("tideStations", []) if str(s.get("id", "")) == sid), None)
+    epoch_sec = float(now) if now is not None else datetime.now(timezone.utc).timestamp()
+
+    live_error: Optional[str] = None
+    if live:
+        begin = datetime.fromtimestamp(epoch_sec, tz=timezone.utc).strftime("%Y%m%d")
+        url = (
+            f"https://api.tidesandcurrents.noaa.gov/api/prod/datagetter?station={sid}"
+            f"&product=predictions&datum=MLLW&interval=hilo&units=metric&time_zone=gmt"
+            f"&format=json&begin_date={begin}&range=48"
+        )
+        try:
+            payload = _default_fetch(url, timeout=timeout) if fetch is None else _invoke_fetch(fetch, url)
+            predictions = parse_coops(payload)
+            return {
+                "id": sid,
+                "name": st.get("name") if st else None,
+                "source": "noaa-coops",
+                "isLive": True,
+                "fallback": False,
+                "liveError": None,
+                "datum": "MLLW",
+                "predictions": predictions,
+            }
+        except Exception as exc:
+            live_error = str(exc)
+
+    if st is None:
+        return None
+    return {
+        "id": sid,
+        "name": st["name"],
+        "source": "seed",
+        "isLive": False,
+        "fallback": bool(live),
+        "liveError": live_error,
+        "datum": "MSL (harmonic M2 approximation)",
+        "predictions": tide_extremes(st, epoch_sec, hours=48),
     }
 
 

@@ -1,7 +1,8 @@
 import http from 'node:http';
+import { realpathSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { isIPv6 } from 'node:net';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   aircraftNear, buoysNear, getBuoyObservation, tideStationsNear, getTidePredictions, sources, seed,
 } from './index.mjs';
@@ -86,7 +87,14 @@ export function createApp({ fetchImpl, limiter = new RateLimiter(), allowLive = 
       const path = url.pathname.replace(/\/+$/, '') || '/';
       const q = url.searchParams;
       const live = allowLive && /^(1|true)$/i.test(q.get('live') ?? '');
-      const opt = (k, d) => (q.has(k) ? q.get(k) : d);
+      const opt = (k, d) => (q.has(k) && String(q.get(k)).trim() !== '' ? q.get(k) : d);
+      const reqCoord = (k) => {
+        const v = q.get(k);
+        if (v === null || v === undefined || String(v).trim() === '') {
+          throw new HttpError(400, `missing required query parameter: ${k}`);
+        }
+        return v;
+      };
       const guard = (fn) => { try { return fn(); } catch (e) { if (e instanceof RangeError) throw new HttpError(400, e.message); throw e; } };
       const guardA = async (fn) => { try { return await fn(); } catch (e) { if (e instanceof RangeError) throw new HttpError(400, e.message); throw e; } };
 
@@ -94,15 +102,24 @@ export function createApp({ fetchImpl, limiter = new RateLimiter(), allowLive = 
       if (path === '/openapi.json') return send(200, openApiSpec());
       if (path === '/v1/sources') return send(200, sources);
       if (path === '/v1/aircraft/near') {
-        const aircraft = await guardA(() => aircraftNear(q.get('lat'), q.get('lng'), { radiusNm: opt('radiusNm', 50), live, fetchImpl }));
-        return send(200, { count: aircraft.length, aircraft });
+        const lat = reqCoord('lat'), lng = reqCoord('lng');
+        const aircraft = await guardA(() => aircraftNear(lat, lng, { radiusNm: opt('radiusNm', 50), live, fetchImpl }));
+        return send(200, {
+          count: aircraft.length,
+          isLive: Boolean(aircraft.isLive),
+          fallback: Boolean(aircraft.fallback),
+          liveError: aircraft.liveError ?? null,
+          aircraft,
+        });
       }
       if (path === '/v1/buoys/near') {
-        const buoys = guard(() => buoysNear(q.get('lat'), q.get('lng'), { radiusKm: opt('radiusKm', 300), limit: opt('limit', 10) }));
+        const lat = reqCoord('lat'), lng = reqCoord('lng');
+        const buoys = guard(() => buoysNear(lat, lng, { radiusKm: opt('radiusKm', 300), limit: opt('limit', 10) }));
         return send(200, { count: buoys.length, buoys });
       }
       if (path === '/v1/tides/near') {
-        const stations = guard(() => tideStationsNear(q.get('lat'), q.get('lng'), { radiusKm: opt('radiusKm', 300), limit: opt('limit', 10) }));
+        const lat = reqCoord('lat'), lng = reqCoord('lng');
+        const stations = guard(() => tideStationsNear(lat, lng, { radiusKm: opt('radiusKm', 300), limit: opt('limit', 10) }));
         return send(200, { count: stations.length, stations });
       }
       let m;
@@ -129,7 +146,19 @@ export function createServer(opts = {}) {
   return http.createServer(createApp(opts));
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+const isMain = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return (
+      pathToFileURL(realpathSync(process.argv[1])).href ===
+      pathToFileURL(realpathSync(fileURLToPath(import.meta.url))).href
+    );
+  } catch {
+    return false;
+  }
+})();
+
+if (isMain) {
   const port = Number(process.env.PORT ?? 8787), host = process.env.HOST ?? '127.0.0.1';
   createServer({ trustProxy: process.env.TRUST_PROXY === '1' }).listen(port, host, () => console.log(`open-air-sea on http://${host}:${port}`));
 }

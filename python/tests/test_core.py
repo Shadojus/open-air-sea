@@ -14,10 +14,15 @@ _PY_ROOT = str(Path(__file__).resolve().parents[1])
 if _PY_ROOT not in sys.path:
     sys.path.insert(0, _PY_ROOT)
 
+from contextlib import redirect_stdout
+import io
+
 from shadojus_air_sea import (
     M2_PERIOD_HOURS,
     aircraft_near,
     buoys_near,
+    get_buoy_observation,
+    get_tide_predictions,
     haversine_km,
     load_seed,
     parse_ndbc,
@@ -25,6 +30,7 @@ from shadojus_air_sea import (
     tide_height,
     tide_stations_near,
 )
+from shadojus_air_sea.cli import main as cli_main
 
 
 SAMPLE_NDBC = """#YY  MM DD hh mm WDIR WSPD GST  WVHT   DPD   APD MWD   PRES  ATMP  WTMP  DEWP  VIS PTDY  TIDE
@@ -251,6 +257,66 @@ class TestParseNdbc(unittest.TestCase):
     def test_missing_header_raises(self):
         with self.assertRaises(ValueError):
             parse_ndbc("not an ndbc table\n1 2 3\n")
+
+    def test_multi_row_scans_newest_non_mm_fields(self):
+        multi = """#YY  MM DD hh mm WDIR WSPD GST  WVHT   DPD   APD MWD   PRES  ATMP  WTMP
+#yr  mo dy hr mn degT m/s  m/s     m   sec   sec degT   hPa  degC  degC
+2026 11 28 14 20 260 11.0 14.0    MM    MM    MM  MM 1000.0  12.1    MM
+2026 11 28 14 10 260 12.0 15.0   4.8    MM   8.0 204 1000.2  12.0    MM
+2026 11 28 14 00 260 10.0 13.0   4.5  11.0   7.5 200 1000.5  12.2  14.3
+"""
+        obs = parse_ndbc(multi)
+        self.assertEqual(obs["observedAt"], "2026-11-28T14:20:00Z")
+        self.assertAlmostEqual(obs["windSpeedKts"], round(11.0 * 1.943844, 1))
+        self.assertAlmostEqual(obs["pressureHpa"], 1000.0)
+        self.assertAlmostEqual(obs["waveHeightM"], 4.8)
+        self.assertAlmostEqual(obs["dominantPeriodSec"], 11.0)
+        self.assertAlmostEqual(obs["waterTempC"], 14.3)
+
+
+class TestBuoyTideAndCli(unittest.TestCase):
+    def test_get_buoy_and_tide_with_live_fallback(self):
+        live_buoy = get_buoy_observation("44008", live=True, fetch=lambda _u: SAMPLE_NDBC)
+        self.assertEqual(live_buoy["source"], "noaa-ndbc")
+        self.assertTrue(live_buoy["isLive"])
+        self.assertFalse(live_buoy["fallback"])
+        self.assertAlmostEqual(live_buoy["waveHeightM"], 1.8)
+
+        def boom(_u: str):
+            raise RuntimeError("offline")
+
+        fb_buoy = get_buoy_observation("44008", live=True, fetch=boom)
+        self.assertEqual(fb_buoy["source"], "seed")
+        self.assertFalse(fb_buoy["isLive"])
+        self.assertTrue(fb_buoy["fallback"])
+        self.assertIn("offline", fb_buoy["liveError"])
+
+        fb_tide = get_tide_predictions("8518750", live=True, fetch=boom, now=1700000000)
+        self.assertEqual(fb_tide["source"], "seed")
+        self.assertTrue(fb_tide["fallback"])
+        self.assertGreaterEqual(len(fb_tide["predictions"]), 7)
+
+    def test_cli_comma_and_space_coords(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cli_main(["buoys", "40.5,-69.5", "--limit", "2"])
+        self.assertEqual(rc, 0)
+        data = json.loads(buf.getvalue())
+        self.assertEqual(data[0]["id"], "44008")
+
+        buf2 = io.StringIO()
+        with redirect_stdout(buf2):
+            rc2 = cli_main(["buoys", "40.5", "-69.5", "--limit", "2"])
+        self.assertEqual(rc2, 0)
+        data2 = json.loads(buf2.getvalue())
+        self.assertEqual(data2[0]["id"], "44008")
+
+        buf3 = io.StringIO()
+        with redirect_stdout(buf3):
+            rc3 = cli_main(["tides", "40.7,-74", "--limit", "2"])
+        self.assertEqual(rc3, 0)
+        data3 = json.loads(buf3.getvalue())
+        self.assertEqual(data3[0]["id"], "8518750")
 
 
 class TestHarmonicTides(unittest.TestCase):

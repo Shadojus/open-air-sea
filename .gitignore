@@ -2,5 +2,7 @@ node_modules/
 __pycache__/
 *.pyc
 *.egg-info/
+build/
+dist/
 data/*.db
 _site/

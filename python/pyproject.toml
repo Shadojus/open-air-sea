@@ -23,6 +23,12 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
 ]
 
+[project.scripts]
+open-air-sea = "shadojus_air_sea.cli:main"
+
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["shadojus_air_sea*"]
+
+[tool.setuptools.package-data]
+shadojus_air_sea = ["seed.json"]

@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Minimal MCP (protocol 2024-11-05) stdio server: newline-delimited JSON-RPC.
+import { realpathSync } from 'node:fs';
 import { createInterface } from 'node:readline';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { aircraftNear, buoysNear, getBuoyObservation, tideStationsNear, getTidePredictions } from './index.mjs';
 
 const latlng = { lat: { type: 'number' }, lng: { type: 'number' } };
@@ -59,4 +60,15 @@ export function serveStdio(input = process.stdin, output = process.stdout) {
   return rl;
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) serveStdio();
+const isMain = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return (
+      pathToFileURL(realpathSync(process.argv[1])).href ===
+      pathToFileURL(realpathSync(fileURLToPath(import.meta.url))).href
+    );
+  } catch {
+    return false;
+  }
+})();
+if (isMain) serveStdio();

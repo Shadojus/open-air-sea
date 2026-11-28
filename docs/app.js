@@ -2,10 +2,23 @@
   'use strict';
 
   const M2_PERIOD_H = 12.4206;
-  const ADSB_TIMEOUT_MS = 6000;
+  const ADSB_TIMEOUT_MS = 15000;
   const ADSB_RADIUS_NM = 100;
   const EARTH_RADIUS_NM = 3440.065;
   const DEG2RAD = Math.PI / 180;
+  const SEED_BADGE_TEXT = 'SEED SNAPSHOT · USE CLI/REST FOR LIVE ADS-B';
+
+  function getLocalApiBase() {
+    try {
+      const raw = new URLSearchParams(window.location.search).get('api');
+      if (!raw) return null;
+      const u = new URL(raw, window.location.origin);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+      return u.toString().replace(/\/+$/, '');
+    } catch (_) {
+      return null;
+    }
+  }
 
   const INLINE_FALLBACK_SEED = {
     buoys: [
@@ -144,7 +157,7 @@
   }
 
   async function loadSeedData() {
-    for (const url of ['seed.json', '../data/seed.json']) {
+    for (const url of ['./seed.json', '../data/seed.json']) {
       try {
         const res = await fetch(url, { cache: 'no-cache' });
         if (!res.ok) continue;
@@ -192,16 +205,24 @@
     dom.sourceBadge.className = 'badge ' + (
       mode === 'live' ? 'badge-live' : mode === 'loading' ? 'badge-loading' : 'badge-seed'
     );
-    dom.sourceBadge.textContent = mode === 'live' ? 'LIVE ADSB.LOL' : mode === 'loading' ? 'FETCHING...' : 'SEED';
+    dom.sourceBadge.textContent = mode === 'live' ? 'LIVE ADSB.LOL (API)' : mode === 'loading' ? 'FETCHING...' : SEED_BADGE_TEXT;
     if (detail) dom.fetchStatus.textContent = detail;
   }
 
   async function fetchLiveAircraft() {
+    const apiBase = getLocalApiBase();
+    if (!apiBase) {
+      state.aircraft = state.seed.aircraft.slice();
+      setSourceBadge('seed', SEED_BADGE_TEXT);
+      updateAllViews();
+      return;
+    }
+
     const seq = ++state.fetchSeq;
     const lat = state.center.lat.toFixed(4);
     const lng = state.center.lng.toFixed(4);
-    const url = `https://api.adsb.lol/v2/point/${lat}/${lng}/${ADSB_RADIUS_NM}`;
-    setSourceBadge('loading', `QUERYING ADSB.LOL (${ADSB_RADIUS_NM}NM)...`);
+    const url = `${apiBase}/v1/aircraft/near?lat=${encodeURIComponent(lat)}&lng=${encodeURIComponent(lng)}&radiusNm=${ADSB_RADIUS_NM}&live=true`;
+    setSourceBadge('loading', `QUERYING LOCAL API (${ADSB_RADIUS_NM}NM)...`);
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), ADSB_TIMEOUT_MS);
@@ -212,15 +233,25 @@
       if (seq !== state.fetchSeq) return;
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
-      if (!data || !Array.isArray(data.ac)) throw new Error('Invalid payload');
-      state.aircraft = normalizeLiveAircraft(data.ac);
-      setSourceBadge('live', `LIVE · ${state.aircraft.length} AC (${formatUtcTime(Date.now())})`);
+      if (data && Array.isArray(data.aircraft)) {
+        state.aircraft = data.aircraft;
+        if (data.isLive) {
+          setSourceBadge('live', `LIVE · ${state.aircraft.length} AC (${formatUtcTime(Date.now())})`);
+        } else {
+          setSourceBadge('seed', `${SEED_BADGE_TEXT}${data.liveError ? ` (${data.liveError})` : ''}`);
+        }
+      } else if (data && Array.isArray(data.ac)) {
+        state.aircraft = normalizeLiveAircraft(data.ac);
+        setSourceBadge('live', `LIVE · ${state.aircraft.length} AC (${formatUtcTime(Date.now())})`);
+      } else {
+        throw new Error('Invalid payload');
+      }
     } catch (err) {
       clearTimeout(timer);
       if (seq !== state.fetchSeq) return;
       state.aircraft = state.seed.aircraft.slice();
-      const reason = err && err.name === 'AbortError' ? 'TIMEOUT 6S' : 'OFFLINE/FALLBACK';
-      setSourceBadge('seed', `SEED FALLBACK (${reason})`);
+      const reason = err && err.name === 'AbortError' ? 'TIMEOUT' : 'API UNREACHABLE';
+      setSourceBadge('seed', `${SEED_BADGE_TEXT} (${reason})`);
     }
 
     updateAllViews();
@@ -749,7 +780,9 @@
       state.selectedTideId = best.id;
     }
     updateAllViews();
-    fetchLiveAircraft();
+    if (getLocalApiBase()) {
+      fetchLiveAircraft();
+    }
   }
 
   function bindEvents() {
@@ -902,8 +935,11 @@
     bindEvents();
     state.seed = await loadSeedData();
     state.aircraft = state.seed.aircraft.slice();
+    setSourceBadge('seed', SEED_BADGE_TEXT);
     updateAllViews();
-    await fetchLiveAircraft();
+    if (getLocalApiBase()) {
+      await fetchLiveAircraft();
+    }
   }
 
   init();
