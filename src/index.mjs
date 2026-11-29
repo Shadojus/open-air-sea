@@ -1,5 +1,6 @@
 // @shadojus/open-air-sea — zero-dependency ADS-B, NDBC buoys and harmonic tides.
-import { readFileSync } from 'node:fs';
+import { readFileSync, existsSync } from 'node:fs';
+import { gunzipSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
@@ -286,4 +287,86 @@ export async function getTidePredictions(stationId, { live = false, fetchImpl, n
     datum: 'MSL (harmonic M2 approximation)',
     predictions: tideExtremes(st, Math.floor(now / 1000), 48),
   };
+}
+
+// ---------- Worldwide OurAirports (6,169 airports / 237 countries) & NOAA NDBC Active Buoys (1,357 / 76 DART) ----------
+let _worldAirports = null;
+let _worldBuoys = null;
+
+export function loadWorldAirports() {
+  if (!_worldAirports) {
+    const p = join(dataDir, 'airports-world.json.gz');
+    _worldAirports = existsSync(p)
+      ? JSON.parse(gunzipSync(readFileSync(p)).toString('utf8'))
+      : { totalAirports: 0, totalCountries: 0, airports: [] };
+  }
+  return _worldAirports;
+}
+
+export function searchAirports(query = '', { country = '', limit = 25 } = {}) {
+  const wa = loadWorldAirports();
+  const q = String(query ?? '').trim().toLowerCase();
+  const cc = String(country ?? '').trim().toUpperCase();
+  const max = Math.max(1, Math.min(200, Math.floor(Number(limit) || 25)));
+  const hits = [];
+  for (const [iata, icao, name, city, isoCountry, continent, lat, lon, elevFt, typeCode, scheduled] of wa.airports || []) {
+    if (cc && cc !== 'ALL' && isoCountry !== cc) continue;
+    if (q && !`${iata} ${icao} ${name} ${city} ${isoCountry}`.toLowerCase().includes(q)) continue;
+    hits.push({
+      iata, icao, name, city, country: isoCountry, continent, lat, lng: lon, elevFt,
+      type: typeCode === 'L' ? 'large_airport' : typeCode === 'M' ? 'medium_airport' : 'scheduled_airport',
+      scheduled: Boolean(scheduled),
+    });
+    if (hits.length >= max) break;
+  }
+  return hits;
+}
+
+export function airportsNear(lat, lng, { radiusKm = 150, limit = 20 } = {}) {
+  const [la, lo] = checkLatLng(lat, lng);
+  const wa = loadWorldAirports();
+  const max = Math.max(1, Math.min(200, Math.floor(Number(limit) || 20)));
+  const hits = [];
+  for (const [iata, icao, name, city, isoCountry, continent, aLat, aLon, elevFt, typeCode, scheduled] of wa.airports || []) {
+    const d = haversineKm(la, lo, aLat, aLon);
+    if (d <= radiusKm) {
+      hits.push({
+        iata, icao, name, city, country: isoCountry, continent, lat: aLat, lng: aLon, elevFt,
+        type: typeCode === 'L' ? 'large_airport' : typeCode === 'M' ? 'medium_airport' : 'scheduled_airport',
+        scheduled: Boolean(scheduled),
+        distanceKm: +d.toFixed(1),
+      });
+    }
+  }
+  hits.sort((a, b) => a.distanceKm - b.distanceKm);
+  return hits.slice(0, max);
+}
+
+export function loadWorldBuoys() {
+  if (!_worldBuoys) {
+    const p = join(dataDir, 'buoys-world.json.gz');
+    _worldBuoys = existsSync(p)
+      ? JSON.parse(gunzipSync(readFileSync(p)).toString('utf8'))
+      : { totalBuoys: 0, dartBuoys: 0, buoys: [] };
+  }
+  return _worldBuoys;
+}
+
+export function worldBuoysNear(lat, lng, { radiusKm = 500, limit = 20, dartOnly = false } = {}) {
+  const [la, lo] = checkLatLng(lat, lng);
+  const wb = loadWorldBuoys();
+  const max = Math.max(1, Math.min(200, Math.floor(Number(limit) || 20)));
+  const hits = [];
+  for (const b of wb.buoys || []) {
+    if (dartOnly && !b.dart) continue;
+    const d = haversineKm(la, lo, b.lat, b.lon);
+    if (d <= radiusKm) {
+      hits.push({
+        id: b.id, name: b.n, lat: b.lat, lng: b.lon, owner: b.o, program: b.p, type: b.t,
+        dart: Boolean(b.dart), met: Boolean(b.met), distanceKm: +d.toFixed(1),
+      });
+    }
+  }
+  hits.sort((a, b) => a.distanceKm - b.distanceKm);
+  return hits.slice(0, max);
 }

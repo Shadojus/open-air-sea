@@ -2,6 +2,8 @@
 
 Zero-dependency **ADS-B aircraft transponders**, **NOAA NDBC wave buoys** and **harmonic tides** — as a Node library, REST API, CLI and MCP server. Python port in [`python/`](python), radar UI in [`docs/`](docs).
 
+**Live Tool:** <https://open-air-sea.shadojus.com> (part of [shadojus.com/open](https://shadojus.com/open)).
+
 - Seed: 62 real NDBC buoy stations, 42 CO-OPS tide stations, 16 sample ADS-B states (works offline).
 - Live adapters (HTTPS, host allowlist, 15 s timeout, NDBC `Range: bytes=0-16384` + 20-row wave scanner, 2 MB cap, explicit `{ isLive, fallback, liveError }` seed fallback):
 

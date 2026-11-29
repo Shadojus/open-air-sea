@@ -7,7 +7,7 @@
   "types": "src/index.d.ts",
   "exports": { ".": { "types": "./src/index.d.ts", "default": "./src/index.mjs" }, "./server": "./src/server.mjs", "./mcp": "./src/mcp.mjs" },
   "bin": { "open-air-sea": "src/cli.mjs", "open-air-sea-mcp": "src/mcp.mjs" },
-  "files": ["src", "data/seed.json", "data/SOURCES.json", "tools", "README.md", "LICENSE"],
+  "files": ["src", "data/seed.json", "data/airports-world.json.gz", "data/buoys-world.json.gz", "data/SOURCES.json", "tools", "README.md", "LICENSE"],
   "scripts": {
     "test": "node --test test/contract.test.mjs",
     "start": "node src/server.mjs",
