@@ -317,7 +317,54 @@ select:focus {
   display: block;
   width: 100%;
   height: 100%;
-  cursor: crosshair;
+  position: absolute;
+  inset: 0;
+  cursor: grab;
+  touch-action: pan-y; /* one finger scrolls the page, two fingers reach the map */
+}
+
+#radar-canvas.is-dragging {
+  cursor: grabbing;
+}
+
+#radar-canvas:focus-visible {
+  outline: 2px solid var(--cyan);
+  outline-offset: -2px;
+}
+
+.zoom-buttons {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.zoom-buttons .btn {
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  font-size: 16px;
+  line-height: 1;
+}
+
+.btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.notice {
+  padding: 8px 12px;
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  border-radius: 4px;
+  background: var(--amber-dim);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.notice[hidden] {
+  display: none;
 }
 
 .radar-legend {
@@ -536,7 +583,11 @@ select:focus {
 
 .col-ac { color: var(--green); font-weight: 600; }
 .col-buoy { color: var(--cyan); font-weight: 600; }
-.col-num { text-align: right; }
+.contact-table .col-num { text-align: right; }
+
+.contacts-note {
+  padding: 10px 11px 6px;
+}
 
 .footer {
   display: flex;
@@ -551,13 +602,17 @@ select:focus {
   color: var(--muted);
 }
 
+.footer a {
+  color: var(--cyan);
+}
+
 .footer strong {
   color: var(--text);
 }
 
 @media (max-width: 1020px) {
   .workspace {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .radar-stage {
     min-height: 380px;
@@ -568,7 +623,77 @@ select:focus {
 }
 
 @media (max-width: 600px) {
+  .app-shell {
+    padding: 8px;
+  }
+  /* Keep the map near the top: sectors scroll sideways instead of wrapping */
+  .presets {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    max-width: 100%;
+  }
+  .presets .btn {
+    flex: none;
+  }
+  .control-group:first-child {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto minmax(0, 1fr) auto;
+    width: 100%;
+  }
+  .control-group:first-child input {
+    width: 100%;
+  }
+  #btn-fetch-live {
+    grid-column: 1 / -1;
+  }
+  .panel-header {
+    flex-wrap: wrap;
+  }
+  .radar-stage {
+    min-height: 0;
+    height: min(100vw, 60vh);
+    flex: none;
+  }
+  .radar-panel {
+    min-height: 0;
+  }
+  .contact-table td,
+  .contact-table th {
+    padding-left: 6px;
+    padding-right: 6px;
+  }
+  .contacts-list {
+    overflow-x: auto;
+  }
   .tide-extrema {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+/* Touch screens: targets big enough for a finger, and no zoom-in when an input gets focus on iOS */
+@media (pointer: coarse) {
+  .btn,
+  .btn-chip,
+  .tab,
+  select,
+  input[type="number"] {
+    min-height: 40px;
+  }
+  select,
+  input[type="number"] {
+    font-size: 16px;
+  }
+  input[type="number"] {
+    width: 96px;
+  }
+  .zoom-buttons .btn {
+    width: 40px;
+  }
+  .toggle {
+    min-height: 40px;
+  }
+  .toggle input {
+    width: 18px;
+    height: 18px;
   }
 }

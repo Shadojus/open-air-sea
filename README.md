@@ -12,6 +12,7 @@ Zero-dependency **ADS-B aircraft transponders**, **NOAA NDBC wave buoys** and **
 | [ADSB.lol](https://api.adsb.lol) `/v2/point/{lat}/{lon}/{radiusNm}` | ODbL-1.0 |
 | [NOAA NDBC Realtime2](https://www.ndbc.noaa.gov/data/realtime2/) | Public Domain |
 | [NOAA CO-OPS](https://api.tidesandcurrents.noaa.gov/api/prod/datagetter) (`predictions`, MLLW, `hilo`, metric) | Public Domain |
+| [Natural Earth](https://www.naturalearthdata.com/about/terms-of-use/) 1:50m land and lakes (coastlines in `docs/land.json`) | Public Domain |
 
 > Seed observations/aircraft are illustrative samples and seed tides use a single M2 harmonic approximation. Use `live: true` for real data. **Not for navigation.**
 
@@ -47,6 +48,7 @@ MCP tools: `aircraft_near`, `buoys_near`, `buoy_observation`, `tide_stations_nea
 npm test                      # node:test, no network
 node tools/build-data.mjs     # data/air-sea.db via node:sqlite (Node >= 22.5)
 node tools/gen-seed.mjs       # regenerate data/seed.json
+node tools/gen-land.mjs <ne_50m_land.geojson> <ne_50m_lakes.geojson>  # regenerate docs/land.json
 python -m unittest discover -s python/tests -t python
 ```
 
