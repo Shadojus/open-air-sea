@@ -26,7 +26,7 @@ export const M2_PERIOD_HOURS: number;
 export function haversineKm(lat1: number, lng1: number, lat2: number, lng2: number): number;
 export function safeFetchText(url: string, opts?: { fetchImpl?: typeof fetch; timeoutMs?: number; headers?: Record<string, string> }): Promise<string>;
 export function parseAdsbLol(json: unknown, origin?: [number, number]): Aircraft[];
-export function parseNdbc(text: string): BuoyObservationFields & { observedAt: string };
+export function parseNdbc(text: string): BuoyObservationFields & { observedAt: string | null };
 export function parseCoops(json: unknown): TideExtreme[];
 export function tideHeight(station: { mslM: number; rangeM: number; m2PhaseDeg: number }, epochSeconds: number): number;
 export function tideExtremes(station: { mslM: number; rangeM: number; m2PhaseDeg: number }, startEpochSeconds: number, hours?: number): TideExtreme[];

@@ -9,7 +9,7 @@
   "bin": { "open-air-sea": "src/cli.mjs", "open-air-sea-mcp": "src/mcp.mjs" },
   "files": ["src", "data/seed.json", "data/airports-world.json.gz", "data/buoys-world.json.gz", "data/SOURCES.json", "tools", "README.md", "LICENSE"],
   "scripts": {
-    "test": "node --test test/contract.test.mjs",
+    "test": "node --test test/contract.test.mjs test/security.test.mjs",
     "start": "node src/server.mjs",
     "build-data": "node tools/build-data.mjs"
   },

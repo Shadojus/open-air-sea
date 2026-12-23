@@ -31,6 +31,31 @@ function num(v, name, min, max) {
 }
 const checkLatLng = (lat, lng) => [num(lat, 'lat', -90, 90), num(lng, 'lng', -180, 180)];
 
+/** Read a response body, aborting as soon as it exceeds MAX_BYTES instead of buffering it all first. */
+async function readCapped(res) {
+  const tooLarge = () => new Error('upstream response too large');
+  if (Number(res.headers?.get?.('content-length')) > MAX_BYTES) {
+    await res.body?.cancel?.();
+    throw tooLarge();
+  }
+  if (typeof res.body?.getReader !== 'function') {
+    const text = await res.text();
+    if (Buffer.byteLength(text) > MAX_BYTES) throw tooLarge();
+    return text;
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > MAX_BYTES) { await reader.cancel(); throw tooLarge(); }
+    chunks.push(value);
+  }
+  return new TextDecoder().decode(Buffer.concat(chunks));
+}
+
 /** HTTPS + host-allowlist guarded fetch with timeout and size cap. Returns response text. */
 export async function safeFetchText(url, { fetchImpl = globalThis.fetch, timeoutMs = 15000, headers = {} } = {}) {
   const u = new URL(url);
@@ -43,12 +68,20 @@ export async function safeFetchText(url, { fetchImpl = globalThis.fetch, timeout
     redirect: 'error',
   });
   if (!res.ok && res.status !== 206) throw new Error(`upstream HTTP ${res.status}`);
-  const text = await res.text();
-  if (text.length > MAX_BYTES) throw new Error('upstream response too large');
-  return text;
+  return readCapped(res);
 }
 
 // ---------- parsers ----------
+
+/**
+ * Upstream strings are untrusted (anyone can transmit an ADS-B callsign) and end up in
+ * terminals, web pages and LLM contexts: keep printable ASCII only and cap the length.
+ */
+function cleanText(v, max) {
+  if (typeof v !== 'string' && typeof v !== 'number') return '';
+  return String(v).replace(/[^\x20-\x7e]/g, '').trim().slice(0, max);
+}
+const errorText = (err) => cleanText(err instanceof Error ? err.message : String(err), 200);
 
 /** Parse an ADSB.lol / readsb v2 payload into normalized aircraft. */
 export function parseAdsbLol(json, origin) {
@@ -58,16 +91,16 @@ export function parseAdsbLol(json, origin) {
     if (!a || typeof a.lat !== 'number' || typeof a.lon !== 'number') continue;
     const ground = a.alt_baro === 'ground';
     const item = {
-      hex: String(a.hex ?? '').toLowerCase(),
-      flight: typeof a.flight === 'string' ? a.flight.trim() : '',
+      hex: cleanText(a.hex, 7).toLowerCase(),
+      flight: cleanText(a.flight, 8),
       lat: a.lat,
       lng: a.lon,
       altBaroFt: ground ? 0 : (typeof a.alt_baro === 'number' ? a.alt_baro : null),
       groundSpeedKt: typeof a.gs === 'number' ? a.gs : null,
       trackDeg: typeof a.track === 'number' ? a.track : null,
       verticalRateFpm: typeof a.baro_rate === 'number' ? a.baro_rate : null,
-      squawk: a.squawk ?? null,
-      category: a.category ?? null,
+      squawk: cleanText(a.squawk, 4) || null,
+      category: cleanText(a.category, 2) || null,
       onGround: ground,
     };
     if (origin) item.distanceNm = +(haversineKm(origin[0], origin[1], a.lat, a.lon) / KM_PER_NM).toFixed(1);
@@ -98,7 +131,8 @@ export function parseNdbc(text) {
   const first = dataRows[0];
   let year = Number(first[0]);
   if (year < 100) year += 2000;
-  const observedAt = `${year}-${first[1]}-${first[2]}T${first[3]}:${first[4]}:00Z`;
+  const stamp = `${year}-${first[1]}-${first[2]}T${first[3]}:${first[4]}:00Z`;
+  const observedAt = /^\d{4}-\d\d-\d\dT\d\d:\d\d:00Z$/.test(stamp) ? stamp : null;
 
   const newest = (k) => {
     const idx = colIdx[k];
@@ -125,10 +159,10 @@ export function parseCoops(json) {
   if (json?.error) throw new Error(json.error.message || 'CO-OPS error');
   const list = Array.isArray(json?.predictions) ? json.predictions : [];
   return list.map((p) => ({
-    time: `${String(p.t).replace(' ', 'T')}:00Z`,
-    type: p.type === 'H' ? 'H' : 'L',
-    heightM: +Number(p.v).toFixed(3),
-  })).filter((p) => Number.isFinite(p.heightM));
+    time: `${String(p?.t).replace(' ', 'T')}:00Z`,
+    type: p?.type === 'H' ? 'H' : 'L',
+    heightM: +Number(p?.v).toFixed(3),
+  })).filter((p) => Number.isFinite(p.heightM) && /^\d{4}-\d\d-\d\dT\d\d:\d\d:00Z$/.test(p.time));
 }
 
 // ---------- harmonic tides ----------
@@ -179,7 +213,7 @@ export async function aircraftNear(lat, lng, { radiusNm = 50, live = false, fetc
         .sort((a, b) => a.distanceNm - b.distanceNm);
       return attachLiveMeta(rows, { isLive: true, fallback: false, liveError: null });
     } catch (err) {
-      liveError = err instanceof Error ? err.message : String(err);
+      liveError = errorText(err);
     }
   }
   const rows = seed.aircraft
@@ -234,7 +268,7 @@ export async function getBuoyObservation(stationId, { live = false, fetchImpl, t
         ...parseNdbc(text),
       };
     } catch (err) {
-      liveError = err instanceof Error ? err.message : String(err);
+      liveError = errorText(err);
     }
   }
   if (!st) return null;
@@ -273,7 +307,7 @@ export async function getTidePredictions(stationId, { live = false, fetchImpl, n
         predictions,
       };
     } catch (err) {
-      liveError = err instanceof Error ? err.message : String(err);
+      liveError = errorText(err);
     }
   }
   if (!st) return null;
