@@ -41,7 +41,7 @@ node src/mcp.mjs               # MCP 2024-11-05 over stdio
 
 > The package is **not published on npm or PyPI**. Run it from a clone of this repository; do not use `npx open-air-sea` or `pip install shadojus-air-sea`, since a package under those names would not come from this project.
 
-REST: `/health`, `/openapi.json` (3.1.0), `/v1/aircraft/near?lat&lng&radiusNm&live`, `/v1/buoys/near`, `/v1/buoys/:id`, `/v1/tides/near`, `/v1/tides/:id`, `/v1/sources`. Responses carry `ETag` (`If-None-Match` → `304`); per-client rate limit with IPv6 clients bucketed by `/64` (`429` + `Retry-After`).
+REST: `/health`, `/openapi.json` (3.1.0), `/v1/aircraft/near?lat&lng&radiusNm&live`, `/v1/buoys/near`, `/v1/buoys/:id`, `/v1/tides/near`, `/v1/tides/:id`, `/v1/sources`. Responses carry `ETag` (`If-None-Match` → `304`); per-client rate limit with IPv6 clients bucketed by `/64` (`429` + `Retry-After`); URLs over 2048 characters → `414`.
 
 MCP tools: `aircraft_near`, `buoys_near`, `buoy_observation`, `tide_stations_near`, `tide_predictions`.
 
