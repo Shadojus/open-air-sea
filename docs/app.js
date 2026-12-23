@@ -3,22 +3,20 @@
 
   const M2_PERIOD_H = 12.4206;
   const ADSB_TIMEOUT_MS = 15000;
-  const ADSB_RADIUS_NM = 100;
-  const EARTH_RADIUS_NM = 3440.065;
+  const ADSB_MAX_RADIUS_NM = 250; // upstream limit
+  const LIVE_REFRESH_MS = 30000;  // matches the API's cache-control max-age
+  const RANGE_STEPS_NM = [50, 100, 200, 350, 600, 1000];
+  const MONO_FONT = '10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+  const CURSOR_HINT = window.matchMedia('(pointer: coarse)').matches
+    ? 'TAP TARGET TO INSPECT · TWO FINGERS PAN AND ZOOM'
+    : 'DRAG TO PAN · SCROLL TO ZOOM · CLICK TARGET TO INSPECT';
+  const {
+    haversineNm, createProjection, normalizeLng, visibleCells, decodeRing, createLabelLayout, resolveApiBase
+  } = globalThis.OpenAirSeaGeo;
   const DEG2RAD = Math.PI / 180;
   const SEED_BADGE_TEXT = 'SEED SNAPSHOT · USE CLI/REST FOR LIVE ADS-B';
 
-  function getLocalApiBase() {
-    try {
-      const raw = new URLSearchParams(window.location.search).get('api');
-      if (!raw) return null;
-      const u = new URL(raw, window.location.origin);
-      if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
-      return u.toString().replace(/\/+$/, '');
-    } catch (_) {
-      return null;
-    }
-  }
+  const apiBase = resolveApiBase(window.location.search, window.location.origin);
 
   const INLINE_FALLBACK_SEED = {
     buoys: [
@@ -54,11 +52,16 @@
     activeTab: 'aircraft',
     hitTargets: [],
     cursorPos: null,
+    land: null, // docs/land.json, null until loaded
     fetchSeq: 0
   };
 
   const dom = {
     canvas: document.getElementById('radar-canvas'),
+    stage: document.getElementById('radar-stage'),
+    btnZoomIn: document.getElementById('btn-zoom-in'),
+    btnZoomOut: document.getElementById('btn-zoom-out'),
+    notice: document.getElementById('notice'),
     sourceBadge: document.getElementById('source-badge'),
     countsReadout: document.getElementById('counts-readout'),
     utcClock: document.getElementById('utc-clock'),
@@ -92,15 +95,8 @@
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
-  }
-
-  function haversineNm(lat1, lng1, lat2, lng2) {
-    const dLat = (lat2 - lat1) * DEG2RAD;
-    const dLng = (lng2 - lng1) * DEG2RAD;
-    const a = Math.sin(dLat / 2) ** 2 +
-      Math.cos(lat1 * DEG2RAD) * Math.cos(lat2 * DEG2RAD) * Math.sin(dLng / 2) ** 2;
-    return 2 * EARTH_RADIUS_NM * Math.asin(Math.min(1, Math.sqrt(a)));
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   }
 
   function formatCoord(lat, lng) {
@@ -209,20 +205,34 @@
     if (detail) dom.fetchStatus.textContent = detail;
   }
 
-  async function fetchLiveAircraft() {
-    const apiBase = getLocalApiBase();
+  function showNotice(text) {
+    dom.notice.textContent = text;
+    dom.notice.hidden = !text;
+  }
+
+  /** Aircraft objects are replaced on every fetch; point the selection at the new one. */
+  function refreshSelection() {
+    const sel = state.selectedTarget;
+    if (!sel || sel.type !== 'aircraft') return;
+    const data = state.aircraft.find((a) => a.hex === sel.id);
+    state.selectedTarget = data ? { ...sel, data } : null;
+  }
+
+  async function fetchLiveAircraft({ silent = false } = {}) {
     if (!apiBase) {
       state.aircraft = state.seed.aircraft.slice();
-      setSourceBadge('seed', SEED_BADGE_TEXT);
+      setSourceBadge('seed', 'SAMPLE DATA');
+      showNotice('This page shows sample aircraft. For live ADS-B, start the local API with "node src/server.mjs" and open this page with ?api=http://127.0.0.1:8787');
       updateAllViews();
       return;
     }
 
     const seq = ++state.fetchSeq;
+    const radiusNm = Math.min(ADSB_MAX_RADIUS_NM, state.rangeNm);
     const lat = state.center.lat.toFixed(4);
     const lng = state.center.lng.toFixed(4);
-    const url = `${apiBase}/v1/aircraft/near?lat=${encodeURIComponent(lat)}&lng=${encodeURIComponent(lng)}&radiusNm=${ADSB_RADIUS_NM}&live=true`;
-    setSourceBadge('loading', `QUERYING LOCAL API (${ADSB_RADIUS_NM}NM)...`);
+    const url = `${apiBase}/v1/aircraft/near?lat=${encodeURIComponent(lat)}&lng=${encodeURIComponent(lng)}&radiusNm=${radiusNm}&live=true`;
+    if (!silent) setSourceBadge('loading', `QUERYING LOCAL API (${radiusNm}NM)...`);
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), ADSB_TIMEOUT_MS);
@@ -238,7 +248,7 @@
         if (data.isLive) {
           setSourceBadge('live', `LIVE · ${state.aircraft.length} AC (${formatUtcTime(Date.now())})`);
         } else {
-          setSourceBadge('seed', `${SEED_BADGE_TEXT}${data.liveError ? ` (${data.liveError})` : ''}`);
+          setSourceBadge('seed', `SAMPLE DATA${data.liveError ? ` (${data.liveError})` : ''}`);
         }
       } else if (data && Array.isArray(data.ac)) {
         state.aircraft = normalizeLiveAircraft(data.ac);
@@ -251,90 +261,145 @@
       if (seq !== state.fetchSeq) return;
       state.aircraft = state.seed.aircraft.slice();
       const reason = err && err.name === 'AbortError' ? 'TIMEOUT' : 'API UNREACHABLE';
-      setSourceBadge('seed', `${SEED_BADGE_TEXT} (${reason})`);
+      setSourceBadge('seed', `SAMPLE DATA (${reason})`);
     }
 
+    refreshSelection();
     updateAllViews();
   }
 
-  // Equirectangular projection centered at state.center with cos(lat) horizontal scale
-  // so that nautical-mile range rings are geometrically circular.
-  function getProjection(width, height) {
-    const pad = 26;
-    const radiusPx = Math.max(60, Math.min(width, height) / 2 - pad);
-    const cx = width / 2;
-    const cy = height / 2;
-    const pxPerNm = radiusPx / state.rangeNm;
-    const cosLat = Math.max(0.15, Math.cos(state.center.lat * DEG2RAD));
+  function getProjection() {
+    return createProjection({
+      center: state.center,
+      rangeNm: state.rangeNm,
+      width: dom.canvas.clientWidth,
+      height: dom.canvas.clientHeight
+    });
+  }
 
-    function project(lat, lng) {
-      const dLatNm = (lat - state.center.lat) * 60;
-      const dLngNm = (lng - state.center.lng) * 60 * cosLat;
-      return {
-        x: cx + dLngNm * pxPerNm,
-        y: cy - dLatNm * pxPerNm
-      };
+  /** Coalesces redraws (pointer moves, resizes) into one per frame. */
+  let frameRequest = 0;
+  function requestRender() {
+    if (frameRequest) return;
+    frameRequest = requestAnimationFrame(() => {
+      frameRequest = 0;
+      renderRadar();
+    });
+  }
+
+  function drawLand(ctx, proj, w, h) {
+    if (!state.land) return;
+    const { step, scale, cells } = state.land;
+    const reachNm = Math.hypot(w, h) / 2 / proj.pxPerNm;
+    const fills = { land: new Path2D(), water: new Path2D() };
+    const coast = new Path2D();
+    for (const key of visibleCells(state.land, state.center, reachNm)) {
+      for (const kind of ['land', 'water']) {
+        for (const rings of cells[key][kind] || []) {
+          for (const ring of rings) {
+            const pts = decodeRing(ring, scale, step).map(([lng, lat, isCut]) => ({ ...proj.project(lat, lng), isCut }));
+            pts.forEach((p, i) => {
+              const next = pts[(i + 1) % pts.length];
+              if (i === 0) fills[kind].moveTo(p.x, p.y);
+              else fills[kind].lineTo(p.x, p.y);
+              if (!p.isCut) {
+                if (i === 0 || pts[i - 1].isCut) coast.moveTo(p.x, p.y);
+                coast.lineTo(next.x, next.y);
+              }
+            });
+            fills[kind].closePath();
+          }
+        }
+      }
     }
-
-    function unproject(x, y) {
-      const dLngNm = (x - cx) / pxPerNm;
-      const dLatNm = (cy - y) / pxPerNm;
-      const lat = Math.max(-85, Math.min(85, state.center.lat + dLatNm / 60));
-      let lng = state.center.lng + dLngNm / (60 * cosLat);
-      if (lng > 180) lng -= 360;
-      if (lng < -180) lng += 360;
-      return { lat, lng };
+    ctx.save();
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = 1;
+    // The thin stroke in the fill color closes hairline gaps between neighboring cells.
+    for (const [kind, color] of [['land', '#1C2935'], ['water', '#0A121C']]) {
+      ctx.fillStyle = color;
+      ctx.strokeStyle = color;
+      ctx.fill(fills[kind], 'evenodd');
+      ctx.stroke(fills[kind]);
     }
+    ctx.strokeStyle = 'rgba(124, 160, 190, 0.55)';
+    ctx.stroke(coast);
+    ctx.restore();
+  }
 
-    return { cx, cy, radiusPx, pxPerNm, project, unproject };
+  function drawGraticule(ctx, proj, w, h) {
+    const { lat: lat0, lng: lng0 } = state.center;
+    const reachDeg = Math.hypot(w, h) / 2 / proj.pxPerNm / 60;
+    const step = state.rangeNm <= 100 ? 1 : state.rangeNm <= 200 ? 2 : state.rangeNm <= 600 ? 5 : 10;
+    const south = Math.max(-90, Math.floor((lat0 - reachDeg) / step) * step);
+    const north = Math.min(90, Math.ceil((lat0 + reachDeg) / step) * step);
+    const maxAbsLat = Math.min(89, Math.abs(lat0) + reachDeg);
+    const lngReach = Math.min(180, reachDeg / Math.cos(maxAbsLat * DEG2RAD));
+    const west = Math.floor((lng0 - lngReach) / step) * step;
+    const east = Math.ceil((lng0 + lngReach) / step) * step;
+
+    const line = (points) => {
+      ctx.beginPath();
+      points.forEach(([lat, lng], i) => {
+        const p = proj.project(lat, lng);
+        if (i === 0) ctx.moveTo(p.x, p.y);
+        else ctx.lineTo(p.x, p.y);
+      });
+      ctx.stroke();
+    };
+    const SEGMENTS = 48;
+    const along = (from, to) => Array.from({ length: SEGMENTS + 1 }, (_, i) => from + ((to - from) * i) / SEGMENTS);
+
+    ctx.save();
+    ctx.strokeStyle = 'rgba(34, 211, 238, 0.10)';
+    ctx.lineWidth = 1;
+    for (let lat = south; lat <= north; lat += step) line(along(west, east).map((lng) => [lat, lng]));
+    for (let lng = west; lng <= east; lng += step) line(along(south, north).map((lat) => [lat, lng]));
+    ctx.restore();
+  }
+
+  /** Writes a label right of its target, or left of it when the right side is taken. */
+  function drawLabel(ctx, labels, { text, x, y, offset, color }) {
+    ctx.save();
+    ctx.font = MONO_FONT;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    const width = ctx.measureText(text).width;
+    const left = [x + offset, x - offset - width].find((lx) => labels.claim(lx, y - 7, width, 14));
+    if (left !== undefined) {
+      ctx.lineJoin = 'round';
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = 'rgba(7, 9, 14, 0.85)';
+      ctx.strokeText(text, left, y);
+      ctx.fillStyle = color;
+      ctx.fillText(text, left, y);
+    }
+    ctx.restore();
   }
 
   function renderRadar() {
     const canvas = dom.canvas;
-    const rect = canvas.parentElement.getBoundingClientRect();
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const w = Math.max(300, Math.floor(rect.width));
-    const h = Math.max(300, Math.floor(rect.height));
+    const w = canvas.clientWidth;
+    const h = canvas.clientHeight;
+    if (!w || !h) return;
 
-    if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
-      canvas.width = Math.floor(w * dpr);
-      canvas.height = Math.floor(h * dpr);
+    if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(h * dpr);
     }
 
     const ctx = canvas.getContext('2d');
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
 
-    const proj = getProjection(w, h);
+    const proj = getProjection();
     const { cx, cy, radiusPx, project } = proj;
+    const labels = createLabelLayout(w, h);
+    const pendingLabels = []; // drawn last, selected target first
 
-    // Subtle equirectangular lat/lng graticule
-    ctx.save();
-    ctx.strokeStyle = 'rgba(34, 211, 238, 0.06)';
-    ctx.lineWidth = 1;
-    const degStep = state.rangeNm <= 120 ? 1 : state.rangeNm <= 250 ? 2 : 5;
-    const minLat = Math.floor(state.center.lat - state.rangeNm / 40);
-    const maxLat = Math.ceil(state.center.lat + state.rangeNm / 40);
-    const minLng = Math.floor(state.center.lng - state.rangeNm / 30);
-    const maxLng = Math.ceil(state.center.lng + state.rangeNm / 30);
-
-    for (let lat = Math.floor(minLat / degStep) * degStep; lat <= maxLat; lat += degStep) {
-      const p = project(lat, state.center.lng);
-      if (p.y < 0 || p.y > h) continue;
-      ctx.beginPath();
-      ctx.moveTo(0, p.y);
-      ctx.lineTo(w, p.y);
-      ctx.stroke();
-    }
-    for (let lng = Math.floor(minLng / degStep) * degStep; lng <= maxLng; lng += degStep) {
-      const p = project(state.center.lat, lng);
-      if (p.x < 0 || p.x > w) continue;
-      ctx.beginPath();
-      ctx.moveTo(p.x, 0);
-      ctx.lineTo(p.x, h);
-      ctx.stroke();
-    }
-    ctx.restore();
+    drawLand(ctx, proj, w, h);
+    drawGraticule(ctx, proj, w, h);
 
     // Azimuth spokes every 30 deg
     ctx.save();
@@ -349,8 +414,8 @@
     }
 
     // Concentric range rings (4 rings)
-    ctx.font = '10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
-    ctx.fillStyle = 'rgba(0, 230, 118, 0.55)';
+    ctx.font = MONO_FONT;
+    ctx.fillStyle = 'rgba(0, 230, 118, 0.7)';
     ctx.textAlign = 'left';
     ctx.textBaseline = 'bottom';
     for (let i = 1; i <= 4; i++) {
@@ -361,6 +426,7 @@
       ctx.arc(cx, cy, r, 0, Math.PI * 2);
       ctx.stroke();
       ctx.fillText(`${nm}NM`, cx + 4, cy - r - 2);
+      labels.block(cx + 4, cy - r - 14, 36, 13);
     }
 
     // Cardinal markers
@@ -403,13 +469,7 @@
         ctx.strokeRect(-s, -s, s * 2, s * 2);
         ctx.restore();
 
-        if (state.layers.labels && isSel) {
-          ctx.save();
-          ctx.font = '10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
-          ctx.fillStyle = '#FCD34D';
-          ctx.fillText(`${st.name} (${st.rangeM}m)`, p.x + 9, p.y + 3);
-          ctx.restore();
-        }
+        if (isSel) pendingLabels.push({ isSel, text: `${st.name} (${st.rangeM}m)`, x: p.x, y: p.y, offset: 10, color: '#FCD34D' });
         hits.push({ type: 'tide', id: st.id, x: p.x, y: p.y, r: 10, data: st });
       }
     }
@@ -420,8 +480,8 @@
         const p = project(b.lat, b.lng);
         if (p.x < -30 || p.x > w + 30 || p.y < -30 || p.y > h + 30) continue;
         const waveM = b.observation && typeof b.observation.waveHeightM === 'number'
-          ? b.observation.waveHeightM : 0.5;
-        const r = 4 + Math.min(20, Math.max(0, waveM) * 4.5);
+          ? b.observation.waveHeightM : null;
+        const r = 4 + Math.min(20, Math.max(0, waveM ?? 0) * 4.5);
         const isSel = state.selectedTarget && state.selectedTarget.type === 'buoy' && state.selectedTarget.id === b.id;
 
         ctx.save();
@@ -438,14 +498,10 @@
         ctx.fillStyle = '#22D3EE';
         ctx.fill();
 
-        if (state.layers.labels) {
-          ctx.font = '10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
-          ctx.fillStyle = isSel ? '#A5F3FC' : 'rgba(34, 211, 238, 0.85)';
-          ctx.textAlign = 'left';
-          ctx.textBaseline = 'middle';
-          ctx.fillText(`${waveM.toFixed(1)}m`, p.x + r + 4, p.y);
-        }
         ctx.restore();
+        if (waveM !== null) {
+          pendingLabels.push({ isSel, text: `${waveM.toFixed(1)}m`, x: p.x, y: p.y, offset: r + 4, color: isSel ? '#A5F3FC' : '#22D3EE' });
+        }
 
         hits.push({ type: 'buoy', id: b.id, x: p.x, y: p.y, r: Math.max(10, r + 3), data: b });
       }
@@ -456,12 +512,12 @@
       for (const ac of state.aircraft) {
         const p = project(ac.lat, ac.lng);
         if (p.x < -30 || p.x > w + 30 || p.y < -30 || p.y > h + 30) continue;
-        const trackDeg = typeof ac.trackDeg === 'number' ? ac.trackDeg : 0;
+        const angle = proj.screenAngle(ac.lat, ac.lng, typeof ac.trackDeg === 'number' ? ac.trackDeg : 0);
         const gs = typeof ac.groundSpeedKt === 'number' ? ac.groundSpeedKt : 0;
         const isSel = state.selectedTarget && state.selectedTarget.type === 'aircraft' && state.selectedTarget.id === ac.hex;
 
-        const vecLen = gs > 0 ? Math.min(54, Math.max(8, gs * 0.095)) : 0;
-        const triSize = isSel ? 7.5 : 6;
+        const vecLen = gs > 0 ? Math.min(30, Math.max(6, gs * 0.05)) : 0;
+        const triSize = isSel ? 9 : 7.5;
 
         ctx.save();
         ctx.translate(p.x, p.y);
@@ -476,7 +532,7 @@
         }
 
         // Rotate by trackDeg (0 deg = North / -Y)
-        ctx.rotate(trackDeg * DEG2RAD);
+        ctx.rotate(angle);
 
         // Heading vector line
         if (vecLen > 0) {
@@ -499,19 +555,19 @@
         ctx.fill();
         ctx.restore();
 
-        if (state.layers.labels) {
-          ctx.save();
-          ctx.font = '10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
-          ctx.fillStyle = isSel ? '#B9F6CA' : 'rgba(0, 230, 118, 0.92)';
-          ctx.textAlign = 'left';
-          ctx.textBaseline = 'middle';
-          const label = `${ac.flight || ac.hex} ${formatAlt(ac)}`;
-          ctx.fillText(label, p.x + 9, p.y - 5);
-          ctx.restore();
-        }
+        pendingLabels.push({
+          isSel, text: `${ac.flight || ac.hex} ${formatAlt(ac)}`, x: p.x, y: p.y - 5, offset: 11, color: isSel ? '#B9F6CA' : '#00E676'
+        });
 
         hits.push({ type: 'aircraft', id: ac.hex, x: p.x, y: p.y, r: 12, data: ac });
       }
+    }
+
+    if (state.layers.labels) {
+      for (const t of hits) labels.block(t.x - 5, t.y - 5, 10, 10);
+      // Aircraft were added last and matter most, so place labels from the end.
+      const ordered = pendingLabels.reverse().sort((a, b) => Number(Boolean(b.isSel)) - Number(Boolean(a.isSel)));
+      for (const l of ordered) drawLabel(ctx, labels, l);
     }
 
     // Hover crosshair
@@ -718,16 +774,26 @@
       .map((b) => ({ ...b, distNm: haversineNm(state.center.lat, state.center.lng, b.lat, b.lng) }))
       .sort((a, b) => a.distNm - b.distNm);
 
-    dom.tabAcCount.textContent = String(acSorted.length);
-    dom.tabBuoyCount.textContent = String(buoySorted.length);
-    dom.countsReadout.textContent = `AC: ${acSorted.length} · BUOY: ${buoySorted.length} · TIDE: ${state.seed.tideStations.length}`;
+    const inRange = (t) => t.distNm <= state.rangeNm;
+    const acCount = acSorted.filter(inRange).length;
+    const buoyCount = buoySorted.filter(inRange).length;
+    const tideCount = state.seed.tideStations
+      .filter((s) => haversineNm(state.center.lat, state.center.lng, s.lat, s.lng) <= state.rangeNm).length;
+
+    dom.tabAcCount.textContent = String(acCount);
+    dom.tabBuoyCount.textContent = String(buoyCount);
+    dom.countsReadout.textContent = `IN RANGE · AC: ${acCount} · BUOY: ${buoyCount} · TIDE: ${tideCount}`;
+
+    // With nothing in range, offer the nearest contacts; a click on a row moves the map there.
+    const pickRows = (sorted, count) => (count ? sorted.slice(0, Math.min(count, 80)) : sorted.slice(0, 5));
+    const emptyNote = (what) => `<div class="contacts-note muted">NO ${what} WITHIN ${state.rangeNm} NM — NEAREST:</div>`;
 
     if (state.activeTab === 'aircraft') {
       if (acSorted.length === 0) {
-        dom.contactsList.innerHTML = '<div style="padding:12px" class="muted">NO AIRCRAFT IN SECTOR</div>';
+        dom.contactsList.innerHTML = '<div class="contacts-note muted">NO AIRCRAFT IN SECTOR</div>';
         return;
       }
-      const rows = acSorted.slice(0, 80).map((ac) => {
+      const rows = pickRows(acSorted, acCount).map((ac) => {
         const isSel = state.selectedTarget && state.selectedTarget.type === 'aircraft' && state.selectedTarget.id === ac.hex;
         return `<tr data-type="aircraft" data-id="${escHtml(ac.hex)}" class="${isSel ? 'selected' : ''}">` +
           `<td class="col-ac">${escHtml(ac.flight || ac.hex)}</td>` +
@@ -737,10 +803,10 @@
           `<td class="col-num">${ac.distNm.toFixed(0)}NM</td>` +
           `</tr>`;
       }).join('');
-      dom.contactsList.innerHTML =
+      dom.contactsList.innerHTML = (acCount ? '' : emptyNote('AIRCRAFT')) +
         `<table class="contact-table"><thead><tr><th>FLIGHT</th><th class="col-num">ALT</th><th class="col-num">GS</th><th class="col-num">TRK</th><th class="col-num">DIST</th></tr></thead><tbody>${rows}</tbody></table>`;
     } else {
-      const rows = buoySorted.slice(0, 80).map((b) => {
+      const rows = pickRows(buoySorted, buoyCount).map((b) => {
         const isSel = state.selectedTarget && state.selectedTarget.type === 'buoy' && state.selectedTarget.id === b.id;
         const o = b.observation || {};
         return `<tr data-type="buoy" data-id="${escHtml(b.id)}" class="${isSel ? 'selected' : ''}">` +
@@ -751,7 +817,7 @@
           `<td class="col-num">${b.distNm.toFixed(0)}NM</td>` +
           `</tr>`;
       }).join('');
-      dom.contactsList.innerHTML =
+      dom.contactsList.innerHTML = (buoyCount ? '' : emptyNote('BUOYS')) +
         `<table class="contact-table"><thead><tr><th>ID</th><th>NAME</th><th class="col-num">WAVE</th><th class="col-num">WIND</th><th class="col-num">DIST</th></tr></thead><tbody>${rows}</tbody></table>`;
     }
   }
@@ -760,6 +826,9 @@
     dom.centerReadout.textContent = `${formatCoord(state.center.lat, state.center.lng)} · ${state.rangeNm} NM`;
     dom.inputLat.value = state.center.lat.toFixed(2);
     dom.inputLng.value = state.center.lng.toFixed(2);
+    dom.selectRange.value = String(state.rangeNm);
+    dom.btnZoomIn.disabled = state.rangeNm === RANGE_STEPS_NM[0];
+    dom.btnZoomOut.disabled = state.rangeNm === RANGE_STEPS_NM[RANGE_STEPS_NM.length - 1];
     populateTideDropdown();
     renderTidePanel();
     renderContactsList();
@@ -769,7 +838,7 @@
 
   function setCenter(lat, lng, autoSelectNearestTide = true) {
     state.center.lat = Math.max(-85, Math.min(85, Number(lat) || 0));
-    state.center.lng = Math.max(-180, Math.min(180, Number(lng) || 0));
+    state.center.lng = normalizeLng(Number(lng) || 0);
     if (autoSelectNearestTide && state.seed.tideStations.length > 0) {
       let best = state.seed.tideStations[0];
       let bestD = Infinity;
@@ -780,28 +849,65 @@
       state.selectedTideId = best.id;
     }
     updateAllViews();
-    if (getLocalApiBase()) {
-      fetchLiveAircraft();
-    }
+    scheduleLiveFetch();
+  }
+
+  /** Panning and zooming change the view many times in a row; ask the API once it settles. */
+  let liveFetchTimer = 0;
+  function scheduleLiveFetch() {
+    if (!apiBase) return;
+    clearTimeout(liveFetchTimer);
+    liveFetchTimer = setTimeout(() => fetchLiveAircraft({ silent: state.aircraftMode === 'live' }), 400);
+  }
+
+  function setRange(rangeNm) {
+    if (rangeNm === state.rangeNm) return;
+    state.rangeNm = rangeNm;
+    updateAllViews();
+    scheduleLiveFetch();
+  }
+
+  /** direction -1 zooms in, +1 zooms out. Returns false at either end. */
+  function zoomStep(direction) {
+    const next = RANGE_STEPS_NM[RANGE_STEPS_NM.indexOf(state.rangeNm) + direction];
+    if (!next) return false;
+    setRange(next);
+    return true;
+  }
+
+  function isInRange(target) {
+    return haversineNm(state.center.lat, state.center.lng, target.lat, target.lng) <= state.rangeNm;
+  }
+
+  function selectTarget(type, data) {
+    state.selectedTarget = { type, id: type === 'aircraft' ? data.hex : data.id, data };
+    if (type === 'tide') state.selectedTideId = data.id;
+    if (isInRange(data)) updateAllViews();
+    else setCenter(data.lat, data.lng, type !== 'tide');
   }
 
   function bindEvents() {
-    dom.btnSetCenter.addEventListener('click', () => {
+    const applyCenterInputs = () => {
       const lat = parseFloat(dom.inputLat.value);
       const lng = parseFloat(dom.inputLng.value);
       if (Number.isFinite(lat) && Number.isFinite(lng)) {
         setCenter(lat, lng, true);
       }
-    });
+    };
+    dom.btnSetCenter.addEventListener('click', applyCenterInputs);
+    for (const input of [dom.inputLat, dom.inputLng]) {
+      input.addEventListener('keydown', (e) => { if (e.key === 'Enter') applyCenterInputs(); });
+    }
 
     dom.btnFetchLive.addEventListener('click', () => {
       fetchLiveAircraft();
     });
 
     dom.selectRange.addEventListener('change', () => {
-      state.rangeNm = Number(dom.selectRange.value) || 200;
-      updateAllViews();
+      setRange(Number(dom.selectRange.value) || 200);
     });
+    dom.btnZoomIn.addEventListener('click', () => zoomStep(-1));
+    dom.btnZoomOut.addEventListener('click', () => zoomStep(1));
 
     document.querySelectorAll('[data-preset]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -816,12 +922,8 @@
     dom.toggleLabels.addEventListener('change', () => { state.layers.labels = dom.toggleLabels.checked; renderRadar(); });
 
     dom.selectTideStation.addEventListener('change', () => {
-      state.selectedTideId = dom.selectTideStation.value;
-      const st = state.seed.tideStations.find((s) => s.id === state.selectedTideId);
-      if (st) state.selectedTarget = { type: 'tide', id: st.id, data: st };
-      renderTidePanel();
-      renderInspector();
-      renderRadar();
+      const st = state.seed.tideStations.find((s) => s.id === dom.selectTideStation.value);
+      if (st) selectTarget('tide', st);
     });
 
     dom.btnNearestTide.addEventListener('click', () => {
@@ -854,70 +956,161 @@
       if (!tr) return;
       const type = tr.getAttribute('data-type');
       const id = tr.getAttribute('data-id');
-      if (type === 'aircraft') {
-        const ac = state.aircraft.find((a) => a.hex === id);
-        if (ac) state.selectedTarget = { type: 'aircraft', id: ac.hex, data: ac };
-      } else if (type === 'buoy') {
-        const b = state.seed.buoys.find((x) => x.id === id);
-        if (b) state.selectedTarget = { type: 'buoy', id: b.id, data: b };
-      }
-      renderContactsList();
-      renderInspector();
-      renderRadar();
+      const data = type === 'aircraft'
+        ? state.aircraft.find((a) => a.hex === id)
+        : state.seed.buoys.find((b) => b.id === id);
+      if (data) selectTarget(type, data);
     });
 
-    // Radar hover readout
-    dom.canvas.addEventListener('mousemove', (e) => {
-      const rect = dom.canvas.getBoundingClientRect();
-      const x = e.clientX - rect.left;
-      const y = e.clientY - rect.top;
-      state.cursorPos = { x, y };
-      const proj = getProjection(rect.width, rect.height);
-      const ll = proj.unproject(x, y);
-      const dist = haversineNm(state.center.lat, state.center.lng, ll.lat, ll.lng);
-      dom.cursorReadout.textContent = `CURSOR ${formatCoord(ll.lat, ll.lng)} · ${dist.toFixed(1)} NM`;
-      renderRadar();
-    });
+    bindMapGestures();
 
-    dom.canvas.addEventListener('mouseleave', () => {
-      state.cursorPos = null;
-      dom.cursorReadout.textContent = 'CLICK MAP TO RE-CENTER · CLICK TARGET TO INSPECT';
-      renderRadar();
-    });
+    // The stage also changes size when the inspector line wraps, not only with the window.
+    new ResizeObserver(requestRender).observe(dom.stage);
+  }
 
-    // Click target to inspect, or click empty radar to set center point
-    dom.canvas.addEventListener('click', (e) => {
-      const rect = dom.canvas.getBoundingClientRect();
-      const x = e.clientX - rect.left;
-      const y = e.clientY - rect.top;
+  /**
+   * Mouse: drag pans, wheel zooms, click inspects or re-centers.
+   * Touch: one finger scrolls the page, a tap inspects or re-centers, two fingers pan and zoom.
+   */
+  function bindMapGestures() {
+    const CLICK_SLOP_PX = 5;
+    const PINCH_STEP = 1.45;
+    const WHEEL_STEP = 90;
+    const { canvas } = dom;
+    const pointers = new Map(); // pointerId -> { x, y }
+    let gesture = null;         // { anchor: {lat,lng}, startX, startY, moved, pinchDist }
+    let wheelSum = 0;
 
-      // Hit test (prefer topmost: aircraft -> buoy -> tide)
+    const localPos = (e) => {
+      const rect = canvas.getBoundingClientRect();
+      return { x: e.clientX - rect.left, y: e.clientY - rect.top };
+    };
+    const midpoint = () => {
+      const pts = [...pointers.values()];
+      return { x: pts.reduce((sum, p) => sum + p.x, 0) / pts.length, y: pts.reduce((sum, p) => sum + p.y, 0) / pts.length };
+    };
+    const pinchDistance = () => {
+      const [a, b] = [...pointers.values()];
+      return Math.hypot(a.x - b.x, a.y - b.y);
+    };
+
+    // Called whenever a finger is added or lifted, so the next move starts from the current state.
+    function beginGesture(moved) {
+      const p = midpoint();
+      gesture = {
+        startX: p.x, startY: p.y, lastX: p.x, lastY: p.y, moved,
+        pinchDist: pointers.size === 2 ? pinchDistance() : 0
+      };
+    }
+
+    function panBy(dx, dy) {
+      const proj = getProjection();
+      const ll = proj.unproject(proj.cx - dx, proj.cy - dy);
+      state.center = { lat: Math.max(-85, Math.min(85, ll.lat)), lng: ll.lng };
+      dom.centerReadout.textContent = `${formatCoord(state.center.lat, state.center.lng)} · ${state.rangeNm} NM`;
+      requestRender();
+    }
+
+    function activate(pos) {
       let hit = null;
-      for (let i = state.hitTargets.length - 1; i >= 0; i--) {
-        const t = state.hitTargets[i];
-        const d = Math.hypot(x - t.x, y - t.y);
-        if (d <= t.r) { hit = t; break; }
+      let hitDist = Infinity;
+      for (const t of state.hitTargets) {
+        const d = Math.hypot(pos.x - t.x, pos.y - t.y);
+        // "<=" lets the target drawn on top win a tie.
+        if (d <= t.r && d <= hitDist) { hit = t; hitDist = d; }
       }
-
       if (hit) {
-        state.selectedTarget = { type: hit.type, id: hit.id, data: hit.data };
-        if (hit.type === 'tide') {
-          state.selectedTideId = hit.id;
-          dom.selectTideStation.value = hit.id;
-          renderTidePanel();
-        }
-        renderContactsList();
-        renderInspector();
-        renderRadar();
+        selectTarget(hit.type, hit.data);
         return;
       }
-
-      const proj = getProjection(rect.width, rect.height);
-      const ll = proj.unproject(x, y);
+      const ll = getProjection().unproject(pos.x, pos.y);
       setCenter(ll.lat, ll.lng, true);
+    }
+
+    canvas.addEventListener('pointerdown', (e) => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      canvas.setPointerCapture(e.pointerId);
+      pointers.set(e.pointerId, localPos(e));
+      beginGesture(pointers.size > 1);
     });
 
-    window.addEventListener('resize', () => renderRadar());
+    canvas.addEventListener('pointermove', (e) => {
+      const pos = localPos(e);
+      if (!pointers.has(e.pointerId)) {
+        state.cursorPos = pos;
+        const ll = getProjection().unproject(pos.x, pos.y);
+        const dist = haversineNm(state.center.lat, state.center.lng, ll.lat, ll.lng);
+        dom.cursorReadout.textContent = `CURSOR ${formatCoord(ll.lat, ll.lng)} · ${dist.toFixed(1)} NM`;
+        requestRender();
+        return;
+      }
+      pointers.set(e.pointerId, pos);
+      const p = midpoint();
+      if (!gesture.moved && Math.hypot(p.x - gesture.startX, p.y - gesture.startY) > CLICK_SLOP_PX) {
+        gesture.moved = true;
+        state.cursorPos = null;
+        canvas.classList.add('is-dragging');
+      }
+      if (!gesture.moved) return;
+      if (e.pointerType !== 'touch' || pointers.size === 2) panBy(p.x - gesture.lastX, p.y - gesture.lastY);
+      gesture.lastX = p.x;
+      gesture.lastY = p.y;
+      if (pointers.size === 2) {
+        const dist = pinchDistance();
+        const ratio = dist / gesture.pinchDist;
+        if (ratio > PINCH_STEP || ratio < 1 / PINCH_STEP) {
+          zoomStep(ratio > 1 ? -1 : 1);
+          gesture.pinchDist = dist;
+        }
+      }
+    });
+
+    function endPointer(e) {
+      if (!pointers.has(e.pointerId)) return;
+      const { moved } = gesture;
+      pointers.delete(e.pointerId);
+      if (pointers.size > 0) {
+        beginGesture(true);
+        return;
+      }
+      canvas.classList.remove('is-dragging');
+      if (!moved && e.type === 'pointerup') activate(localPos(e));
+      else if (moved) setCenter(state.center.lat, state.center.lng, true);
+    }
+    canvas.addEventListener('pointerup', endPointer);
+    canvas.addEventListener('pointercancel', endPointer);
+
+    canvas.addEventListener('pointerleave', () => {
+      state.cursorPos = null;
+      dom.cursorReadout.textContent = CURSOR_HINT;
+      requestRender();
+    });
+
+    canvas.addEventListener('wheel', (e) => {
+      const direction = Math.sign(e.deltaY);
+      const canZoom = RANGE_STEPS_NM[RANGE_STEPS_NM.indexOf(state.rangeNm) + direction];
+      if (!canZoom) { wheelSum = 0; return; } // at the last step the page scrolls again
+      e.preventDefault();
+      // Line and page based wheels report small numbers; trackpads send many small pixel deltas.
+      const deltaPx = e.deltaMode === 0 ? e.deltaY : direction * WHEEL_STEP;
+      wheelSum = Math.sign(wheelSum) === direction ? wheelSum + deltaPx : deltaPx;
+      if (Math.abs(wheelSum) >= WHEEL_STEP) {
+        wheelSum = 0;
+        zoomStep(direction);
+      }
+    }, { passive: false });
+
+    canvas.addEventListener('keydown', (e) => {
+      const PAN_PX = 60;
+      const pan = { ArrowLeft: [PAN_PX, 0], ArrowRight: [-PAN_PX, 0], ArrowUp: [0, PAN_PX], ArrowDown: [0, -PAN_PX] }[e.key];
+      if (pan) {
+        panBy(...pan);
+        setCenter(state.center.lat, state.center.lng, true);
+      } else if (e.key === '+' || e.key === '=') zoomStep(-1);
+      else if (e.key === '-') zoomStep(1);
+      else return;
+      e.preventDefault();
+    });
   }
 
   function startClock() {
@@ -930,15 +1123,29 @@
     setInterval(() => renderTidePanel(), 60000);
   }
 
+  async function loadLand() {
+    try {
+      const res = await fetch('./land.json');
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      state.land = await res.json();
+      requestRender();
+    } catch (err) {
+      console.warn('Coastlines could not be loaded:', err);
+    }
+  }
+
   async function init() {
+    dom.cursorReadout.textContent = CURSOR_HINT;
     startClock();
     bindEvents();
     state.seed = await loadSeedData();
     state.aircraft = state.seed.aircraft.slice();
-    setSourceBadge('seed', SEED_BADGE_TEXT);
+    setSourceBadge('seed', 'SAMPLE DATA');
     updateAllViews();
-    if (getLocalApiBase()) {
+    loadLand();
+    if (apiBase) {
       await fetchLiveAircraft();
+      setInterval(() => { if (!document.hidden) fetchLiveAircraft({ silent: true }); }, LIVE_REFRESH_MS);
     }
   }
 

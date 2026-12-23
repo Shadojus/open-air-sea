@@ -3,6 +3,10 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' http://127.0.0.1:* http://localhost:*; base-uri 'none'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
+  <meta name="description" content="Open airspace and maritime radar: ADS-B aircraft, NOAA wave buoys and tides on one map.">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='6' fill='%2300E676'/%3E%3C/svg%3E">
   <title>OPEN-AIR-SEA // Airspace &amp; Maritime Radar</title>
   <link rel="stylesheet" href="style.css">
 </head>
@@ -15,7 +19,7 @@
       </div>
       <div class="status-strip">
         <span id="source-badge" class="badge badge-seed" title="Aircraft telemetry source">SEED SNAPSHOT · USE CLI/REST FOR LIVE ADS-B</span>
-        <span id="counts-readout" class="readout-pill">AC: -- · BUOY: -- · TIDE: --</span>
+        <span id="counts-readout" class="readout-pill">IN RANGE · AC: -- · BUOY: -- · TIDE: --</span>
         <span id="utc-clock" class="readout-pill clock">--:--:-- UTC</span>
       </div>
     </header>
@@ -33,10 +37,12 @@
       <div class="control-group">
         <label for="select-range">RANGE</label>
         <select id="select-range">
+          <option value="50">50 NM</option>
           <option value="100">100 NM</option>
           <option value="200" selected>200 NM</option>
           <option value="350">350 NM</option>
           <option value="600">600 NM</option>
+          <option value="1000">1000 NM</option>
         </select>
       </div>
 
@@ -57,14 +63,20 @@
       </div>
     </section>
 
+    <div id="notice" class="notice" role="status" hidden></div>
+
     <main class="workspace">
       <section class="panel radar-panel" aria-label="Radar scope">
         <div class="panel-header">
           <div class="panel-title">RADAR SCOPE <span id="center-readout" class="muted">40.650°N 73.500°W · 200 NM</span></div>
-          <div id="cursor-readout" class="panel-meta">CLICK MAP TO RE-CENTER · CLICK TARGET TO INSPECT</div>
+          <div id="cursor-readout" class="panel-meta">DRAG TO PAN · SCROLL TO ZOOM · CLICK TARGET TO INSPECT</div>
         </div>
-        <div class="radar-stage">
-          <canvas id="radar-canvas" aria-label="Equirectangular airspace and maritime radar"></canvas>
+        <div id="radar-stage" class="radar-stage">
+          <canvas id="radar-canvas" tabindex="0" role="application" aria-label="Airspace and maritime radar map. Arrow keys pan, plus and minus zoom."></canvas>
+          <div class="zoom-buttons">
+            <button id="btn-zoom-in" class="btn" type="button" aria-label="Zoom in">+</button>
+            <button id="btn-zoom-out" class="btn" type="button" aria-label="Zoom out">−</button>
+          </div>
         </div>
         <div class="radar-legend">
           <span class="legend-item"><span class="sym sym-ac"></span>AIRCRAFT (ROTATED BY TRACK · VECTOR ∝ GS)</span>
@@ -106,11 +118,12 @@
     </main>
 
     <footer class="footer">
-      <span>DATA ATTRIBUTION: <strong>ADSB.lol</strong> (ODbL) · <strong>NOAA NDBC &amp; CO-OPS</strong> (Public Domain)</span>
+      <span>DATA ATTRIBUTION: <strong>ADSB.lol</strong> (ODbL) · <strong>NOAA NDBC &amp; CO-OPS</strong> (Public Domain) · <strong>Natural Earth</strong> (Public Domain)</span>
       <span>@shadojus/open-air-sea · <a href="https://open-air-sea.shadojus.com" target="_blank" rel="noopener noreferrer">open-air-sea.shadojus.com</a> · <a href="https://shadojus.com/open" target="_blank" rel="noopener noreferrer">shadojus.com/open</a></span>
     </footer>
   </div>
 
+  <script src="geo.js"></script>
   <script src="app.js"></script>
 </body>
 </html>
