@@ -25,6 +25,7 @@ ALLOWED_HOSTS = frozenset(
     }
 )
 
+_TIMESTAMP_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:00Z")
 _NDBC_HEADER_RE = re.compile(r"^#\s*YY\s+MM\s+DD\b")
 
 
@@ -86,6 +87,16 @@ def haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
     return EARTH_RADIUS_KM * 2.0 * math.asin(min(1.0, math.sqrt(a)))
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects: following one would leave the host allowlist."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
 def _default_fetch_text(
     url: str,
     timeout: float = 15.0,
@@ -103,7 +114,7 @@ def _default_fetch_text(
     if headers:
         req_headers.update(headers)
     req = urllib.request.Request(url, headers=req_headers)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _OPENER.open(req, timeout=timeout) as resp:
         status = getattr(resp, "status", 200)
         if status not in (200, 206):
             raise ValueError(f"Upstream HTTP {status}")
@@ -133,6 +144,13 @@ def _invoke_fetch(fetch: Optional[Callable[[str], Any]], url: str) -> Any:
             data = data.decode("utf-8")
         return json.loads(data)
     return result
+
+
+def _clean_text(val: Any, max_len: int) -> str:
+    """Untrusted upstream text: keep printable ASCII only and cap the length."""
+    if isinstance(val, bool) or not isinstance(val, (str, int, float)):
+        return ""
+    return re.sub(r"[^\x20-\x7e]", "", str(val)).strip()[:max_len]
 
 
 def _is_number(val: Any) -> bool:
@@ -167,20 +185,17 @@ def parse_adsb_lol(
         else:
             alt_ft = None
 
-        flight_raw = raw.get("flight")
-        flight = flight_raw.strip() if isinstance(flight_raw, str) else ""
-
         item: Dict[str, Any] = {
-            "hex": str(raw.get("hex", "")).lower(),
-            "flight": flight,
+            "hex": _clean_text(raw.get("hex"), 7).lower(),
+            "flight": _clean_text(raw.get("flight"), 8),
             "lat": float(lat),
             "lng": float(lon),
             "altBaroFt": alt_ft,
             "groundSpeedKt": raw.get("gs") if _is_number(raw.get("gs")) else None,
             "trackDeg": raw.get("track") if _is_number(raw.get("track")) else None,
             "verticalRateFpm": raw.get("baro_rate") if _is_number(raw.get("baro_rate")) else None,
-            "squawk": raw.get("squawk"),
-            "category": raw.get("category"),
+            "squawk": _clean_text(raw.get("squawk"), 4) or None,
+            "category": _clean_text(raw.get("category"), 2) or None,
             "onGround": on_ground,
         }
         if origin is not None:
@@ -325,12 +340,14 @@ def parse_ndbc(text: str) -> Dict[str, Any]:
         raise ValueError("NDBC table contains no data rows")
 
     first = data_rows[0]
-    observed_at: Optional[str] = None
+    observed_at: Optional[str]
     try:
         year = int(first[0])
         if year < 100:
             year += 2000
         observed_at = f"{year:04d}-{first[1]}-{first[2]}T{first[3]}:{first[4]}:00Z"
+        if not _TIMESTAMP_RE.fullmatch(observed_at):
+            observed_at = None
     except ValueError:
         observed_at = None
 
@@ -377,10 +394,12 @@ def parse_coops(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
             continue
         if not math.isfinite(height):
             continue
-        t_str = str(p.get("t", "")).replace(" ", "T")
+        time_str = str(p.get("t", "")).replace(" ", "T") + ":00Z"
+        if not _TIMESTAMP_RE.fullmatch(time_str):
+            continue
         out.append(
             {
-                "time": f"{t_str}:00Z",
+                "time": time_str,
                 "type": "H" if p.get("type") == "H" else "L",
                 "heightM": height,
             }
@@ -388,7 +407,7 @@ def parse_coops(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
     return out
 
 
-_STATION_ID_RE = re.compile(r"^[A-Za-z0-9]{3,10}$")
+_STATION_ID_RE = re.compile(r"[A-Za-z0-9]{3,10}")
 
 
 def get_buoy_observation(
@@ -400,7 +419,7 @@ def get_buoy_observation(
 ) -> Optional[Dict[str, Any]]:
     """Return latest observation for an NDBC buoy (live Range fetch with seed fallback)."""
     sid = str(station_id).strip()
-    if not _STATION_ID_RE.match(sid):
+    if not _STATION_ID_RE.fullmatch(sid):
         raise ValueError("invalid stationId")
     sid_up = sid.upper()
     seed = load_seed(data_path)
@@ -434,7 +453,7 @@ def get_buoy_observation(
                 **obs,
             }
         except Exception as exc:
-            live_error = str(exc)
+            live_error = _clean_text(str(exc), 200)
 
     if st is None:
         return None
@@ -462,7 +481,7 @@ def get_tide_predictions(
 ) -> Optional[Dict[str, Any]]:
     """Return 48h high/low tide predictions (live NOAA CO-OPS with harmonic M2 fallback)."""
     sid = str(station_id).strip()
-    if not _STATION_ID_RE.match(sid):
+    if not _STATION_ID_RE.fullmatch(sid):
         raise ValueError("invalid stationId")
     seed = load_seed(data_path)
     st = next((s for s in seed.get("tideStations", []) if str(s.get("id", "")) == sid), None)
@@ -490,7 +509,7 @@ def get_tide_predictions(
                 "predictions": predictions,
             }
         except Exception as exc:
-            live_error = str(exc)
+            live_error = _clean_text(str(exc), 200)
 
     if st is None:
         return None

@@ -26,6 +26,9 @@ async function callTool(name, a = {}) {
 }
 
 export async function handle(msg) {
+  if (msg === null || typeof msg !== 'object' || Array.isArray(msg)) {
+    return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'invalid request' } };
+  }
   const { id, method, params } = msg;
   const isNote = id === undefined;
   const ok = (result) => (isNote ? null : { jsonrpc: '2.0', id, result });
@@ -43,8 +46,8 @@ export async function handle(msg) {
         return ok({ isError: true, content: [{ type: 'text', text: e.message }] });
       }
     default:
-      if (method?.startsWith('notifications/')) return null;
-      return err(-32601, `method not found: ${method}`);
+      if (typeof method === 'string' && method.startsWith('notifications/')) return null;
+      return err(-32601, `method not found: ${String(method).slice(0, 100)}`);
   }
 }
 
