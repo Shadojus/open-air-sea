@@ -76,7 +76,7 @@ const qp = (p) => ({
   schema: { type: 'number' }, name: p, in: 'query', required: true,
 });
 export function openApiSpec() {
-  const ok = (d) => ({ 200: { description: d, content: { 'application/json': { schema: { type: 'object' } } } }, 429: { description: 'Rate limited' }, 503: { description: 'Too many parallel live lookups' } });
+  const ok = (d) => ({ 200: { description: d, content: { 'application/json': { schema: { type: 'object' } } } }, 414: { description: 'URL longer than 2048 characters' }, 429: { description: 'Rate limited' }, 503: { description: 'Too many parallel live lookups' } });
   const live = { name: 'live', in: 'query', schema: { type: 'boolean' }, description: 'Use live upstream (falls back to seed).' };
   const id = { name: 'id', in: 'path', required: true, schema: { type: 'string' } };
   return {
@@ -93,6 +93,15 @@ export function openApiSpec() {
       '/v1/tides/{id}': { get: { summary: 'High/low tide predictions', parameters: [id, live], responses: { ...ok('Predictions'), 404: { description: 'Unknown station' } } } },
     },
   };
+}
+
+const MAX_URL_LENGTH = 2048;
+
+/** Linear on purpose: `/\/+$/` backtracks quadratically on a long run of slashes and blocks the event loop. */
+function stripTrailingSlashes(path) {
+  let end = path.length;
+  while (end > 0 && path[end - 1] === '/') end--;
+  return path.slice(0, end);
 }
 
 class HttpError extends Error { constructor(status, msg, headers) { super(msg); this.status = status; this.headers = headers; } }
@@ -122,8 +131,9 @@ export function createApp({ fetchImpl, limiter = new RateLimiter(), liveGate = n
       if (!rl.allowed) return send(429, { error: 'rate limit exceeded' }, { 'retry-after': String(rl.retryAfterSec) });
 
       const parse = (fn, what) => { try { return fn(); } catch { throw new HttpError(400, `malformed ${what}`); } };
+      if (req.url.length > MAX_URL_LENGTH) throw new HttpError(414, 'url too long');
       const url = parse(() => new URL(req.url, 'http://x'), 'url');
-      const path = url.pathname.replace(/\/+$/, '') || '/';
+      const path = stripTrailingSlashes(url.pathname) || '/';
       const q = url.searchParams;
       const live = allowLive && /^(1|true)$/i.test(q.get('live') ?? '');
       const opt = (k, d) => (q.has(k) && String(q.get(k)).trim() !== '' ? q.get(k) : d);

@@ -103,3 +103,12 @@ test('package stays dependency-free and has no install scripts', () => {
   assert.deepEqual(pkg.dependencies, {});
   for (const s of ['preinstall', 'install', 'postinstall', 'prepare']) assert.equal(pkg.scripts[s], undefined);
 });
+
+test('long URLs are refused and trailing slashes are stripped in linear time', async () => {
+  const { server, base } = await listen();
+  try {
+    assert.equal((await fetch(`${base}/x${'/'.repeat(15_000)}a`)).status, 414);
+    assert.equal((await fetch(`${base}/health///`)).status, 200);
+    assert.equal((await fetch(`${base}/x${'/'.repeat(2000)}a`)).status, 404);
+  } finally { server.close(); }
+});
