@@ -691,8 +691,11 @@ def search_airports(query: str = "", country: str = "", limit: int = 25) -> List
     Exact code matches come first, then names or cities that start with the query, then any
     other match; larger airports first.
     """
-    q = str(query or "").strip().lower()
-    cc = str(country or "").strip().upper()
+    for name, value in (("query", query), ("country", country)):
+        if value is not None and not isinstance(value, str):
+            raise ValueError(f"{name} must be a string")
+    q = (query or "").strip().lower()
+    cc = (country or "").strip().upper()
     limit = _validate_limit(limit)
     hits: List[Tuple[int, Sequence[Any]]] = []
     for row in load_world_airports()["airports"]:

@@ -161,6 +161,13 @@ test('MCP: aircraft keep their live flags, unknown stations and bad input are to
     assert.doesNotMatch(r.content[0].text, /internal error/);
   }
   for (const t of TOOLS) assert.ok(t.description.length > 20 && t.inputSchema.type === 'object', t.name);
+  // Any JSON value in any argument is either accepted or refused with a message, never "internal error".
+  const base = { lat: 1, lng: 2, stationId: '44008', query: 'a' };
+  for (const t of TOOLS) for (const k of Object.keys(t.inputSchema.properties)) for (const v of [null, 1, 'x', [], {}, true, [1], { toString: 1 }, '\u0000']) {
+    const r = await call(t.name, { ...base, [k]: v });
+    if (r.isError) assert.doesNotMatch(r.content[0].text, /internal error/, `${t.name} ${k}=${JSON.stringify(v)}`);
+  }
+  assert.equal((await call('buoys_near', { lat: [1], lng: 2 })).isError, true);
 });
 
 test('CLI: usage errors exit 2, bad input and unknown stations exit 1', () => {

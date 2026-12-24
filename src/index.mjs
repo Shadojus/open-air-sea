@@ -26,7 +26,8 @@ export function haversineKm(lat1, lng1, lat2, lng2) {
 }
 
 function num(v, name, min, max) {
-  if (v === null || v === undefined || typeof v === 'boolean' || String(v).trim() === '') {
+  // Numbers and numeric strings only: `Number([5])` is 5 and `String({ toString: 1 })` throws.
+  if ((typeof v !== 'number' && typeof v !== 'string') || String(v).trim() === '') {
     throw new RangeError(`${name} must be a number in [${min}, ${max}]`);
   }
   const n = Number(v);
@@ -269,7 +270,7 @@ export function tideStationsNear(lat, lng, { radiusKm = 300, limit = 10 } = {}) 
 }
 
 const NO_OBSERVATION = Object.freeze({ waveHeightM: null, dominantPeriodSec: null, waterTempC: null, windSpeedKts: null, pressureHpa: null });
-const idOk = (id) => /^[A-Za-z0-9]{3,10}$/.test(String(id));
+const idOk = (id) => (typeof id === 'string' || typeof id === 'number') && /^[A-Za-z0-9]{3,10}$/.test(String(id));
 
 export async function getBuoyObservation(stationId, { live = false, fetchImpl, timeoutMs = 15000 } = {}) {
   if (!idOk(stationId)) throw new RangeError('invalid stationId');
@@ -386,8 +387,13 @@ function airport([iata, icao, name, city, country, continent, lat, lng, elevFt, 
  * then names or cities that start with the query, then any other match; larger airports first.
  */
 export function searchAirports(query = '', { country = '', limit = 25 } = {}) {
-  const q = String(query ?? '').trim().toLowerCase();
-  const cc = String(country ?? '').trim().toUpperCase();
+  const text = (v, name) => {
+    if (v === null || v === undefined) return '';
+    if (typeof v !== 'string') throw new RangeError(`${name} must be a string`);
+    return v.trim();
+  };
+  const q = text(query, 'query').toLowerCase();
+  const cc = text(country, 'country').toUpperCase();
   limit = checkLimit(limit);
   const hits = [];
   for (const row of loadWorldAirports().airports) {
