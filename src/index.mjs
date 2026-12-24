@@ -1,5 +1,5 @@
-// @shadojus/open-air-sea — zero-dependency ADS-B, NDBC buoys and harmonic tides.
-import { readFileSync, existsSync } from 'node:fs';
+// @shadojus/open-air-sea — zero-dependency ADS-B, NDBC buoys, tides and bundled airport/station catalogs.
+import { readFileSync } from 'node:fs';
 import { gunzipSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
@@ -8,11 +8,15 @@ const here = dirname(fileURLToPath(import.meta.url));
 const dataDir = join(here, '..', 'data');
 export const seed = JSON.parse(readFileSync(join(dataDir, 'seed.json'), 'utf8'));
 export const sources = JSON.parse(readFileSync(join(dataDir, 'SOURCES.json'), 'utf8'));
+export const VERSION = JSON.parse(readFileSync(join(here, '..', 'package.json'), 'utf8')).version;
 
-export const ALLOWED_HOSTS = Object.freeze(sources.sources.map((s) => s.host));
+/** Hosts the live adapters may call. Bundled catalogs (no `host`) never add to this list. */
+export const ALLOWED_HOSTS = Object.freeze(sources.sources.filter((s) => s.host).map((s) => s.host));
 export const M2_PERIOD_HOURS = 12.4206;
+export const TIDE_WINDOW_HOURS = 48;
 const KM_PER_NM = 1.852;
 const MAX_BYTES = 2_000_000;
+const MAX_LIMIT = 500;
 
 export function haversineKm(lat1, lng1, lat2, lng2) {
   const rad = Math.PI / 180;
@@ -22,7 +26,8 @@ export function haversineKm(lat1, lng1, lat2, lng2) {
 }
 
 function num(v, name, min, max) {
-  if (v === null || v === undefined || typeof v === 'boolean' || String(v).trim() === '') {
+  // Numbers and numeric strings only: `Number([5])` is 5 and `String({ toString: 1 })` throws.
+  if ((typeof v !== 'number' && typeof v !== 'string') || String(v).trim() === '') {
     throw new RangeError(`${name} must be a number in [${min}, ${max}]`);
   }
   const n = Number(v);
@@ -30,6 +35,10 @@ function num(v, name, min, max) {
   return n;
 }
 const checkLatLng = (lat, lng) => [num(lat, 'lat', -90, 90), num(lng, 'lng', -180, 180)];
+const checkRadiusKm = (v) => num(v, 'radiusKm', 0, 20000);
+const checkLimit = (v) => Math.floor(num(v, 'limit', 1, MAX_LIMIT));
+/** Plain decimal for URLs: `String(1e-7)` would put "1e-7" into the path. */
+const coord = (n) => String(+n.toFixed(5));
 
 /** Read a response body, aborting as soon as it exceeds MAX_BYTES instead of buffering it all first. */
 async function readCapped(res) {
@@ -64,7 +73,7 @@ export async function safeFetchText(url, { fetchImpl = globalThis.fetch, timeout
   if (typeof fetchImpl !== 'function') throw new Error('no fetch implementation available');
   const res = await fetchImpl(u.toString(), {
     signal: AbortSignal.timeout(timeoutMs),
-    headers: { 'user-agent': 'open-air-sea/0.1 (+https://github.com/shadojus/open-air-sea)', accept: '*/*', ...headers },
+    headers: { 'user-agent': `open-air-sea/${VERSION} (+https://github.com/Shadojus/open-air-sea)`, accept: '*/*', ...headers },
     redirect: 'error',
   });
   if (!res.ok && res.status !== 206) throw new Error(`upstream HTTP ${res.status}`);
@@ -111,7 +120,11 @@ export function parseAdsbLol(json, origin) {
 
 const NDBC_MISSING = (s) => s === undefined || s === 'MM' || s === '' || !Number.isFinite(Number(s));
 
-/** Parse up to the first 20 data rows (newest first) of an NDBC realtime2 `.txt` table, picking the newest non-MM value per field. */
+/**
+ * Parse up to the first 20 data rows (newest first) of an NDBC realtime2 `.txt` table, picking the
+ * newest non-MM value per field. `observedAt` is the time of the newest row; a field that row
+ * reports as missing comes from an older row.
+ */
 export function parseNdbc(text) {
   const lines = String(text).split(/\r?\n/).filter((l) => l.trim());
   const hi = lines.findIndex((l) => /^#\s*YY\s+MM\s+DD/.test(l));
@@ -142,14 +155,13 @@ export function parseNdbc(text) {
     }
     return null;
   };
-  const r = (x, d = 1) => (x === null ? null : +x.toFixed(d));
   const wspd = newest('WSPD');
   return {
     observedAt,
     waveHeightM: newest('WVHT'),
     dominantPeriodSec: newest('DPD'),
     waterTempC: newest('WTMP'),
-    windSpeedKts: wspd === null ? null : r(wspd * 1.943844),
+    windSpeedKts: wspd === null ? null : +(wspd * 1.943844).toFixed(1),
     pressureHpa: newest('PRES'),
   };
 }
@@ -207,9 +219,10 @@ export async function aircraftNear(lat, lng, { radiusNm = 50, live = false, fetc
   let liveError = null;
   if (live) {
     try {
-      const url = `https://api.adsb.lol/v2/point/${lat}/${lng}/${Math.round(radiusNm)}`;
+      const url = `https://api.adsb.lol/v2/point/${coord(lat)}/${coord(lng)}/${Math.ceil(radiusNm)}`;
       const json = JSON.parse(await safeFetchText(url, { fetchImpl, timeoutMs }));
       const rows = parseAdsbLol(json, [lat, lng]).map((a) => ({ ...a, source: 'adsb-lol' }))
+        .filter((a) => a.distanceNm <= radiusNm)
         .sort((a, b) => a.distanceNm - b.distanceNm);
       return attachLiveMeta(rows, { isLive: true, fallback: false, liveError: null });
     } catch (err) {
@@ -223,10 +236,24 @@ export async function aircraftNear(lat, lng, { radiusNm = 50, live = false, fetc
   return attachLiveMeta(rows, { isLive: false, fallback: Boolean(live), liveError });
 }
 
+/**
+ * JSON form of an `aircraftNear` result. The live flags sit on the array as non-enumerable
+ * properties, so `JSON.stringify(result)` alone would drop them.
+ */
+export function aircraftReport(aircraft) {
+  return {
+    count: aircraft.length,
+    isLive: Boolean(aircraft.isLive),
+    fallback: Boolean(aircraft.fallback),
+    liveError: aircraft.liveError ?? null,
+    aircraft: [...aircraft],
+  };
+}
+
 function nearest(list, lat, lng, radiusKm, limit) {
   [lat, lng] = checkLatLng(lat, lng);
-  radiusKm = num(radiusKm, 'radiusKm', 0, 20000);
-  limit = Math.floor(num(limit, 'limit', 1, 500));
+  radiusKm = checkRadiusKm(radiusKm);
+  limit = checkLimit(limit);
   return list
     .map((s) => ({ ...s, distanceKm: +haversineKm(lat, lng, s.lat, s.lng).toFixed(1) }))
     .filter((s) => s.distanceKm <= radiusKm)
@@ -242,12 +269,15 @@ export function tideStationsNear(lat, lng, { radiusKm = 300, limit = 10 } = {}) 
   return nearest(seed.tideStations, lat, lng, radiusKm, limit);
 }
 
-const idOk = (id) => /^[A-Za-z0-9]{3,10}$/.test(String(id));
+const NO_OBSERVATION = Object.freeze({ waveHeightM: null, dominantPeriodSec: null, waterTempC: null, windSpeedKts: null, pressureHpa: null });
+const idOk = (id) => (typeof id === 'string' || typeof id === 'number') && /^[A-Za-z0-9]{3,10}$/.test(String(id));
 
 export async function getBuoyObservation(stationId, { live = false, fetchImpl, timeoutMs = 15000 } = {}) {
   if (!idOk(stationId)) throw new RangeError('invalid stationId');
   const id = String(stationId).toUpperCase();
   const st = seed.buoys.find((b) => b.id.toUpperCase() === id);
+  // Stations outside the seed still get their name and position from the bundled NDBC catalog.
+  const meta = st ?? ndbcStation(id);
   let liveError = null;
   if (live) {
     try {
@@ -258,9 +288,9 @@ export async function getBuoyObservation(stationId, { live = false, fetchImpl, t
       });
       return {
         id,
-        name: st?.name ?? null,
-        lat: st?.lat ?? null,
-        lng: st?.lng ?? null,
+        name: meta?.name ?? null,
+        lat: meta?.lat ?? null,
+        lng: meta?.lng ?? null,
         source: 'noaa-ndbc',
         isLive: true,
         fallback: false,
@@ -271,18 +301,19 @@ export async function getBuoyObservation(stationId, { live = false, fetchImpl, t
       liveError = errorText(err);
     }
   }
-  if (!st) return null;
+  if (!meta) return null;
   return {
-    id: st.id,
-    name: st.name,
-    lat: st.lat,
-    lng: st.lng,
-    source: 'seed',
+    id: meta.id,
+    name: meta.name,
+    lat: meta.lat,
+    lng: meta.lng,
+    // A station known only from the catalog has no sample observation: all fields stay null.
+    source: st ? 'seed' : 'ndbc-catalog',
     isLive: false,
     fallback: Boolean(live),
     liveError,
     observedAt: null,
-    ...st.observation,
+    ...(st?.observation ?? NO_OBSERVATION),
   };
 }
 
@@ -293,9 +324,13 @@ export async function getTidePredictions(stationId, { live = false, fetchImpl, n
   let liveError = null;
   if (live) {
     try {
+      // CO-OPS starts at midnight UTC of begin_date: ask for 72 h and keep the same window as the
+      // seed model (now … now + 48 h), instead of a list that starts in the past and ends early.
       const begin = new Date(now).toISOString().slice(0, 10).replace(/-/g, '');
-      const url = `https://api.tidesandcurrents.noaa.gov/api/prod/datagetter?station=${id}&product=predictions&datum=MLLW&interval=hilo&units=metric&time_zone=gmt&format=json&begin_date=${begin}&range=48`;
-      const predictions = parseCoops(JSON.parse(await safeFetchText(url, { fetchImpl, timeoutMs })));
+      const url = `https://api.tidesandcurrents.noaa.gov/api/prod/datagetter?station=${id}&product=predictions&datum=MLLW&interval=hilo&units=metric&time_zone=gmt&format=json&begin_date=${begin}&range=72`;
+      const end = now + TIDE_WINDOW_HOURS * 3600_000;
+      const predictions = parseCoops(JSON.parse(await safeFetchText(url, { fetchImpl, timeoutMs })))
+        .filter((p) => { const t = Date.parse(p.time); return t >= now && t <= end; });
       return {
         id,
         name: st?.name ?? null,
@@ -319,88 +354,101 @@ export async function getTidePredictions(stationId, { live = false, fetchImpl, n
     fallback: Boolean(live),
     liveError,
     datum: 'MSL (harmonic M2 approximation)',
-    predictions: tideExtremes(st, Math.floor(now / 1000), 48),
+    predictions: tideExtremes(st, Math.floor(now / 1000), TIDE_WINDOW_HOURS),
   };
 }
 
-// ---------- Worldwide OurAirports (6,169 airports / 237 countries) & NOAA NDBC Active Buoys (1,357 / 76 DART) ----------
+// ---------- bundled catalogs: OurAirports airports and NDBC active stations ----------
 let _worldAirports = null;
 let _worldBuoys = null;
+let _stationById = null;
+
+const readGz = (name) => JSON.parse(gunzipSync(readFileSync(join(dataDir, name))).toString('utf8'));
 
 export function loadWorldAirports() {
-  if (!_worldAirports) {
-    const p = join(dataDir, 'airports-world.json.gz');
-    _worldAirports = existsSync(p)
-      ? JSON.parse(gunzipSync(readFileSync(p)).toString('utf8'))
-      : { totalAirports: 0, totalCountries: 0, airports: [] };
-  }
-  return _worldAirports;
-}
-
-export function searchAirports(query = '', { country = '', limit = 25 } = {}) {
-  const wa = loadWorldAirports();
-  const q = String(query ?? '').trim().toLowerCase();
-  const cc = String(country ?? '').trim().toUpperCase();
-  const max = Math.max(1, Math.min(200, Math.floor(Number(limit) || 25)));
-  const hits = [];
-  for (const [iata, icao, name, city, isoCountry, continent, lat, lon, elevFt, typeCode, scheduled] of wa.airports || []) {
-    if (cc && cc !== 'ALL' && isoCountry !== cc) continue;
-    if (q && !`${iata} ${icao} ${name} ${city} ${isoCountry}`.toLowerCase().includes(q)) continue;
-    hits.push({
-      iata, icao, name, city, country: isoCountry, continent, lat, lng: lon, elevFt,
-      type: typeCode === 'L' ? 'large_airport' : typeCode === 'M' ? 'medium_airport' : 'scheduled_airport',
-      scheduled: Boolean(scheduled),
-    });
-    if (hits.length >= max) break;
-  }
-  return hits;
-}
-
-export function airportsNear(lat, lng, { radiusKm = 150, limit = 20 } = {}) {
-  const [la, lo] = checkLatLng(lat, lng);
-  const wa = loadWorldAirports();
-  const max = Math.max(1, Math.min(200, Math.floor(Number(limit) || 20)));
-  const hits = [];
-  for (const [iata, icao, name, city, isoCountry, continent, aLat, aLon, elevFt, typeCode, scheduled] of wa.airports || []) {
-    const d = haversineKm(la, lo, aLat, aLon);
-    if (d <= radiusKm) {
-      hits.push({
-        iata, icao, name, city, country: isoCountry, continent, lat: aLat, lng: aLon, elevFt,
-        type: typeCode === 'L' ? 'large_airport' : typeCode === 'M' ? 'medium_airport' : 'scheduled_airport',
-        scheduled: Boolean(scheduled),
-        distanceKm: +d.toFixed(1),
-      });
-    }
-  }
-  hits.sort((a, b) => a.distanceKm - b.distanceKm);
-  return hits.slice(0, max);
+  return (_worldAirports ??= readGz('airports-world.json.gz'));
 }
 
 export function loadWorldBuoys() {
-  if (!_worldBuoys) {
-    const p = join(dataDir, 'buoys-world.json.gz');
-    _worldBuoys = existsSync(p)
-      ? JSON.parse(gunzipSync(readFileSync(p)).toString('utf8'))
-      : { totalBuoys: 0, dartBuoys: 0, buoys: [] };
-  }
-  return _worldBuoys;
+  return (_worldBuoys ??= readGz('buoys-world.json.gz'));
 }
 
-export function worldBuoysNear(lat, lng, { radiusKm = 500, limit = 20, dartOnly = false } = {}) {
-  const [la, lo] = checkLatLng(lat, lng);
-  const wb = loadWorldBuoys();
-  const max = Math.max(1, Math.min(200, Math.floor(Number(limit) || 20)));
-  const hits = [];
-  for (const b of wb.buoys || []) {
-    if (dartOnly && !b.dart) continue;
-    const d = haversineKm(la, lo, b.lat, b.lon);
-    if (d <= radiusKm) {
-      hits.push({
-        id: b.id, name: b.n, lat: b.lat, lng: b.lon, owner: b.o, program: b.p, type: b.t,
-        dart: Boolean(b.dart), met: Boolean(b.met), distanceKm: +d.toFixed(1),
-      });
-    }
-  }
-  hits.sort((a, b) => a.distanceKm - b.distanceKm);
-  return hits.slice(0, max);
+const AIRPORT_TYPES = { L: 'large_airport', M: 'medium_airport' };
+function airport([iata, icao, name, city, country, continent, lat, lng, elevFt, typeCode, scheduled]) {
+  return {
+    iata, icao, name, city, country, continent, lat, lng, elevFt,
+    type: AIRPORT_TYPES[typeCode] ?? 'scheduled_airport',
+    scheduled: Boolean(scheduled),
+  };
 }
+
+/**
+ * Search airports by IATA/ICAO code, name, city or country code. Exact code matches come first,
+ * then names or cities that start with the query, then any other match; larger airports first.
+ */
+export function searchAirports(query = '', { country = '', limit = 25 } = {}) {
+  const text = (v, name) => {
+    if (v === null || v === undefined) return '';
+    if (typeof v !== 'string') throw new RangeError(`${name} must be a string`);
+    return v.trim();
+  };
+  const q = text(query, 'query').toLowerCase();
+  const cc = text(country, 'country').toUpperCase();
+  limit = checkLimit(limit);
+  const hits = [];
+  for (const row of loadWorldAirports().airports) {
+    const [iata, icao, name, city, isoCountry, , , , , typeCode] = row;
+    if (cc && cc !== 'ALL' && isoCountry !== cc) continue;
+    let rank = 0;
+    if (q) {
+      const n = name.toLowerCase(), c = city.toLowerCase();
+      if (iata.toLowerCase() === q || icao.toLowerCase() === q) rank = 0;
+      else if (n.startsWith(q) || c.startsWith(q)) rank = 1;
+      else if (`${iata} ${icao} ${n} ${c} ${isoCountry}`.toLowerCase().includes(q)) rank = 2;
+      else continue;
+    }
+    hits.push([rank * 3 + (typeCode === 'L' ? 0 : typeCode === 'M' ? 1 : 2), row]);
+  }
+  // Array.prototype.sort is stable: equal ranks keep the catalog order.
+  return hits.sort((a, b) => a[0] - b[0]).slice(0, limit).map(([, row]) => airport(row));
+}
+
+export function airportsNear(lat, lng, { radiusKm = 150, limit = 20 } = {}) {
+  [lat, lng] = checkLatLng(lat, lng);
+  radiusKm = checkRadiusKm(radiusKm);
+  limit = checkLimit(limit);
+  const hits = [];
+  for (const row of loadWorldAirports().airports) {
+    const d = haversineKm(lat, lng, row[6], row[7]);
+    if (d <= radiusKm) hits.push({ ...airport(row), distanceKm: +d.toFixed(1) });
+  }
+  return hits.sort((a, b) => a.distanceKm - b.distanceKm).slice(0, limit);
+}
+
+const station = (b) => ({
+  id: b.id, name: b.n, lat: b.lat, lng: b.lon, owner: b.o, program: b.p, type: b.t,
+  met: Boolean(b.met), currents: Boolean(b.cur), waterQuality: Boolean(b.wq), dart: Boolean(b.dart),
+});
+
+function ndbcStation(id) {
+  _stationById ??= new Map(loadWorldBuoys().buoys.map((b) => [b.id.toUpperCase(), b]));
+  const b = _stationById.get(String(id).toUpperCase());
+  return b ? station(b) : null;
+}
+
+/** Active NDBC stations (buoys, fixed platforms, DART tsunameters …) near a point. */
+export function ndbcStationsNear(lat, lng, { radiusKm = 500, limit = 20, dartOnly = false } = {}) {
+  [lat, lng] = checkLatLng(lat, lng);
+  radiusKm = checkRadiusKm(radiusKm);
+  limit = checkLimit(limit);
+  const hits = [];
+  for (const b of loadWorldBuoys().buoys) {
+    if (dartOnly && !b.dart) continue;
+    const d = haversineKm(lat, lng, b.lat, b.lon);
+    if (d <= radiusKm) hits.push({ ...station(b), distanceKm: +d.toFixed(1) });
+  }
+  return hits.sort((a, b) => a.distanceKm - b.distanceKm).slice(0, limit);
+}
+
+/** @deprecated Earlier name of {@link ndbcStationsNear}. */
+export const worldBuoysNear = ndbcStationsNear;

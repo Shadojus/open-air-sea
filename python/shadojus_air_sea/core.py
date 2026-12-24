@@ -2,21 +2,27 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 import math
 import re
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+
+__version__ = "0.2.0"
 
 EARTH_RADIUS_KM = 6371.0088
 KM_PER_NM = 1.852
 M2_PERIOD_HOURS = 12.4206
 KNOTS_PER_MPS = 1.943844
+TIDE_WINDOW_HOURS = 48
 MAX_RESPONSE_BYTES = 2_000_000
+MAX_LIMIT = 500
+# Hosts the live adapters may call; the same list as the "host" entries in data/SOURCES.json.
 ALLOWED_HOSTS = frozenset(
     {
         "api.adsb.lol",
@@ -75,6 +81,51 @@ def _validate_lat_lng(lat: float, lng: float) -> Tuple[float, float]:
     return lat_f, lng_f
 
 
+def _validate_radius_km(radius_km: float) -> float:
+    if radius_km is None or isinstance(radius_km, bool):
+        raise ValueError("radius_km must be a finite number in [0, 20000]")
+    radius_f = float(radius_km)
+    if not math.isfinite(radius_f) or radius_f < 0 or radius_f > 20000:
+        raise ValueError("radius_km must be a finite number in [0, 20000]")
+    return radius_f
+
+
+def _validate_limit(limit: Optional[int]) -> Optional[int]:
+    if limit is None:
+        return None
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1 or limit > MAX_LIMIT:
+        raise ValueError(f"limit must be an integer in [1, {MAX_LIMIT}] or None")
+    return limit
+
+
+def _coord(value: float) -> str:
+    """Plain decimal for URLs: ``str(1e-07)`` would put "1e-07" into the path."""
+    text = f"{value:.5f}".rstrip("0").rstrip(".")
+    return "0" if text in ("-0", "") else text
+
+
+class LiveList(list):
+    """A list of results that also says where they came from.
+
+    ``is_live``: the data came from the upstream. ``fallback``: live was requested, failed
+    (``live_error``) and bundled sample data was returned instead.
+    """
+
+    is_live: bool = False
+    fallback: bool = False
+    live_error: Optional[str] = None
+
+    def report(self) -> Dict[str, Any]:
+        """Plain dict for JSON output, the same shape as the REST API and the Node CLI."""
+        return {
+            "count": len(self),
+            "isLive": self.is_live,
+            "fallback": self.fallback,
+            "liveError": self.live_error,
+            "aircraft": list(self),
+        }
+
+
 def haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
     """Great-circle distance in kilometers between two WGS84 coordinates."""
     rad = math.pi / 180.0
@@ -108,7 +159,7 @@ def _default_fetch_text(
     if parsed.hostname not in ALLOWED_HOSTS:
         raise ValueError(f"Host not allowlisted: {parsed.hostname}")
     req_headers = {
-        "User-Agent": "shadojus-air-sea/0.1 (+https://github.com/shadojus/open-air-sea)",
+        "User-Agent": f"shadojus-air-sea/{__version__} (+https://github.com/Shadojus/open-air-sea)",
         "Accept": "application/json, text/plain, */*",
     }
     if headers:
@@ -212,31 +263,37 @@ def aircraft_near(
     live: bool = False,
     fetch: Optional[Callable[[str], Any]] = None,
     data_path: Optional[Union[str, Path]] = None,
-) -> List[Dict[str, Any]]:
-    """Return aircraft within ``radius_nm`` nautical miles, sorted by ``distanceNm``."""
-    lat_f, lng_f = _validate_lat_lng(lat, lng)
-    radius_f = float(radius_nm)
-    if not math.isfinite(radius_f) or radius_f <= 0 or radius_f > 250:
-        raise ValueError("radius_nm must be a finite number in (0, 250]")
+) -> LiveList:
+    """Return aircraft within ``radius_nm`` nautical miles, sorted by ``distanceNm``.
 
+    The returned list carries ``is_live``, ``fallback`` and ``live_error``.
+    """
+    lat_f, lng_f = _validate_lat_lng(lat, lng)
+    if radius_nm is None or isinstance(radius_nm, bool):
+        raise ValueError("radius_nm must be a finite number in [1, 250]")
+    radius_f = float(radius_nm)
+    if not math.isfinite(radius_f) or radius_f < 1 or radius_f > 250:
+        raise ValueError("radius_nm must be a finite number in [1, 250]")
+
+    results = LiveList()
     if live:
-        url = f"https://api.adsb.lol/v2/point/{lat_f}/{lng_f}/{round(radius_f)}"
+        url = f"https://api.adsb.lol/v2/point/{_coord(lat_f)}/{_coord(lng_f)}/{math.ceil(radius_f)}"
         try:
             payload = _invoke_fetch(fetch, url)
-            parsed = parse_adsb_lol(payload, origin=(lat_f, lng_f))
-            results = []
-            for ac in parsed:
+            for ac in parse_adsb_lol(payload, origin=(lat_f, lng_f)):
                 if ac["distanceNm"] <= radius_f:
                     entry = dict(ac)
                     entry["source"] = "adsb-lol"
                     results.append(entry)
             results.sort(key=lambda a: a["distanceNm"])
+            results.is_live = True
             return results
-        except Exception:
-            pass
+        except Exception as exc:
+            results = LiveList()
+            results.fallback = True
+            results.live_error = _clean_text(str(exc), 200)
 
     seed = load_seed(data_path)
-    results = []
     for ac in seed.get("aircraft", []):
         dist_nm = round(haversine_km(lat_f, lng_f, ac["lat"], ac["lng"]) / KM_PER_NM, 1)
         if dist_nm <= radius_f:
@@ -257,12 +314,8 @@ def _nearest_stations(
     limit: Optional[int],
 ) -> List[Dict[str, Any]]:
     lat_f, lng_f = _validate_lat_lng(lat, lng)
-    radius_f = float(radius_km)
-    if not math.isfinite(radius_f) or radius_f < 0 or radius_f > 20000:
-        raise ValueError("radius_km must be a finite number in [0, 20000]")
-    if limit is not None:
-        if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
-            raise ValueError("limit must be a positive integer or None")
+    radius_f = _validate_radius_km(radius_km)
+    limit = _validate_limit(limit)
 
     results: List[Dict[str, Any]] = []
     for st in stations:
@@ -312,7 +365,11 @@ def _parse_ndbc_float(token: Optional[str]) -> Optional[float]:
 
 
 def parse_ndbc(text: str) -> Dict[str, Any]:
-    """Parse up to the first 20 data rows (newest first) of an NDBC realtime2 table, picking newest non-MM per field."""
+    """Parse up to the first 20 data rows (newest first) of an NDBC realtime2 table.
+
+    Each field is the newest non-MM value. ``observedAt`` is the time of the newest row; a field
+    that row reports as missing comes from an older row.
+    """
     lines = [line for line in str(text).splitlines() if line.strip()]
     header_idx = -1
     for idx, line in enumerate(lines):
@@ -408,6 +465,13 @@ def parse_coops(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
 
 
 _STATION_ID_RE = re.compile(r"[A-Za-z0-9]{3,10}")
+_NO_OBSERVATION = {
+    "waveHeightM": None,
+    "dominantPeriodSec": None,
+    "waterTempC": None,
+    "windSpeedKts": None,
+    "pressureHpa": None,
+}
 
 
 def get_buoy_observation(
@@ -424,6 +488,8 @@ def get_buoy_observation(
     sid_up = sid.upper()
     seed = load_seed(data_path)
     st = next((b for b in seed.get("buoys", []) if str(b.get("id", "")).upper() == sid_up), None)
+    # Stations outside the seed still get their name and position from the bundled NDBC catalog.
+    meta = st if st is not None else _ndbc_station(sid_up)
 
     live_error: Optional[str] = None
     if live:
@@ -443,9 +509,9 @@ def get_buoy_observation(
             obs = parse_ndbc(text)
             return {
                 "id": sid_up,
-                "name": st.get("name") if st else None,
-                "lat": st.get("lat") if st else None,
-                "lng": st.get("lng") if st else None,
+                "name": meta.get("name") if meta else None,
+                "lat": meta.get("lat") if meta else None,
+                "lng": meta.get("lng") if meta else None,
                 "source": "noaa-ndbc",
                 "isLive": True,
                 "fallback": False,
@@ -455,19 +521,20 @@ def get_buoy_observation(
         except Exception as exc:
             live_error = _clean_text(str(exc), 200)
 
-    if st is None:
+    if meta is None:
         return None
     return {
-        "id": st["id"],
-        "name": st["name"],
-        "lat": st["lat"],
-        "lng": st["lng"],
-        "source": "seed",
+        "id": meta["id"],
+        "name": meta["name"],
+        "lat": meta["lat"],
+        "lng": meta["lng"],
+        # A station known only from the catalog has no sample observation: all fields stay None.
+        "source": "seed" if st is not None else "ndbc-catalog",
         "isLive": False,
         "fallback": bool(live),
         "liveError": live_error,
         "observedAt": None,
-        **(st.get("observation") or {}),
+        **((st or {}).get("observation") or _NO_OBSERVATION),
     }
 
 
@@ -479,7 +546,7 @@ def get_tide_predictions(
     data_path: Optional[Union[str, Path]] = None,
     timeout: float = 15.0,
 ) -> Optional[Dict[str, Any]]:
-    """Return 48h high/low tide predictions (live NOAA CO-OPS with harmonic M2 fallback)."""
+    """Return high/low tides from now to now + 48 h (live NOAA CO-OPS with harmonic M2 fallback)."""
     sid = str(station_id).strip()
     if not _STATION_ID_RE.fullmatch(sid):
         raise ValueError("invalid stationId")
@@ -489,15 +556,21 @@ def get_tide_predictions(
 
     live_error: Optional[str] = None
     if live:
-        begin = datetime.fromtimestamp(epoch_sec, tz=timezone.utc).strftime("%Y%m%d")
+        # CO-OPS starts at midnight UTC of begin_date: ask for 72 h and keep the same window as the
+        # seed model (now … now + 48 h), instead of a list that starts in the past and ends early.
+        start = datetime.fromtimestamp(epoch_sec, tz=timezone.utc)
+        begin = start.strftime("%Y%m%d")
+        lo = start.strftime("%Y-%m-%dT%H:%M:%SZ")
+        hi = (start + timedelta(hours=TIDE_WINDOW_HOURS)).strftime("%Y-%m-%dT%H:%M:%SZ")
         url = (
             f"https://api.tidesandcurrents.noaa.gov/api/prod/datagetter?station={sid}"
             f"&product=predictions&datum=MLLW&interval=hilo&units=metric&time_zone=gmt"
-            f"&format=json&begin_date={begin}&range=48"
+            f"&format=json&begin_date={begin}&range=72"
         )
         try:
             payload = _default_fetch(url, timeout=timeout) if fetch is None else _invoke_fetch(fetch, url)
-            predictions = parse_coops(payload)
+            # Same fixed-width UTC format on both sides, so plain string comparison is correct.
+            predictions = [p for p in parse_coops(payload) if lo <= p["time"] <= hi]
             return {
                 "id": sid,
                 "name": st.get("name") if st else None,
@@ -521,7 +594,7 @@ def get_tide_predictions(
         "fallback": bool(live),
         "liveError": live_error,
         "datum": "MSL (harmonic M2 approximation)",
-        "predictions": tide_extremes(st, epoch_sec, hours=48),
+        "predictions": tide_extremes(st, epoch_sec, hours=TIDE_WINDOW_HOURS),
     }
 
 
@@ -568,3 +641,144 @@ def tide_extremes(
         )
         k += 1
     return extremes
+
+
+# ---------- bundled catalogs: OurAirports airports and NDBC active stations ----------
+
+_AIRPORT_TYPES = {"L": "large_airport", "M": "medium_airport"}
+
+
+@lru_cache(maxsize=4)
+def _load_catalog(name: str) -> Dict[str, Any]:
+    here = Path(__file__).resolve().parent
+    for candidate in (here / name, here.parent.parent / "data" / name):
+        if candidate.is_file():
+            with gzip.open(candidate, "rt", encoding="utf-8") as fh:
+                return json.load(fh)
+    raise FileNotFoundError(f"Could not locate {name}")
+
+
+def load_world_airports() -> Dict[str, Any]:
+    """The bundled OurAirports catalog (public domain)."""
+    return _load_catalog("airports-world.json.gz")
+
+
+def load_world_buoys() -> Dict[str, Any]:
+    """The bundled catalog of active NDBC stations (public domain)."""
+    return _load_catalog("buoys-world.json.gz")
+
+
+def _airport(row: Sequence[Any]) -> Dict[str, Any]:
+    iata, icao, name, city, country, continent, lat, lng, elev_ft, type_code, scheduled = row
+    return {
+        "iata": iata,
+        "icao": icao,
+        "name": name,
+        "city": city,
+        "country": country,
+        "continent": continent,
+        "lat": lat,
+        "lng": lng,
+        "elevFt": elev_ft,
+        "type": _AIRPORT_TYPES.get(type_code, "scheduled_airport"),
+        "scheduled": bool(scheduled),
+    }
+
+
+def search_airports(query: str = "", country: str = "", limit: int = 25) -> List[Dict[str, Any]]:
+    """Search airports by IATA/ICAO code, name, city or country code.
+
+    Exact code matches come first, then names or cities that start with the query, then any
+    other match; larger airports first.
+    """
+    for name, value in (("query", query), ("country", country)):
+        if value is not None and not isinstance(value, str):
+            raise ValueError(f"{name} must be a string")
+    q = (query or "").strip().lower()
+    cc = (country or "").strip().upper()
+    limit = _validate_limit(limit)
+    hits: List[Tuple[int, Sequence[Any]]] = []
+    for row in load_world_airports()["airports"]:
+        iata, icao, name, city, iso_country = row[0], row[1], row[2], row[3], row[4]
+        if cc and cc != "ALL" and iso_country != cc:
+            continue
+        rank = 0
+        if q:
+            n, c = name.lower(), city.lower()
+            if q in (iata.lower(), icao.lower()):
+                rank = 0
+            elif n.startswith(q) or c.startswith(q):
+                rank = 1
+            elif q in f"{iata} {icao} {n} {c} {iso_country}".lower():
+                rank = 2
+            else:
+                continue
+        hits.append((rank * 3 + {"L": 0, "M": 1}.get(row[9], 2), row))
+    hits.sort(key=lambda h: h[0])  # stable: equal ranks keep the catalog order
+    return [_airport(row) for _, row in hits[:limit]]
+
+
+def airports_near(lat: float, lng: float, radius_km: float = 150, limit: int = 20) -> List[Dict[str, Any]]:
+    """Return airports within ``radius_km`` km, sorted ascending by ``distanceKm``."""
+    lat_f, lng_f = _validate_lat_lng(lat, lng)
+    radius_f = _validate_radius_km(radius_km)
+    limit = _validate_limit(limit)
+    hits = []
+    for row in load_world_airports()["airports"]:
+        dist = haversine_km(lat_f, lng_f, row[6], row[7])
+        if dist <= radius_f:
+            entry = _airport(row)
+            entry["distanceKm"] = round(dist, 1)
+            hits.append(entry)
+    hits.sort(key=lambda a: a["distanceKm"])
+    return hits[:limit]
+
+
+def _station(b: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "id": b["id"],
+        "name": b["n"],
+        "lat": b["lat"],
+        "lng": b["lon"],
+        "owner": b["o"],
+        "program": b["p"],
+        "type": b["t"],
+        "met": bool(b["met"]),
+        "currents": bool(b["cur"]),
+        "waterQuality": bool(b["wq"]),
+        "dart": bool(b["dart"]),
+    }
+
+
+@lru_cache(maxsize=1)
+def _stations_by_id() -> Dict[str, Dict[str, Any]]:
+    return {b["id"].upper(): b for b in load_world_buoys()["buoys"]}
+
+
+def _ndbc_station(station_id: str) -> Optional[Dict[str, Any]]:
+    b = _stations_by_id().get(station_id.upper())
+    return _station(b) if b else None
+
+
+def ndbc_stations_near(
+    lat: float,
+    lng: float,
+    radius_km: float = 500,
+    limit: int = 20,
+    dart_only: bool = False,
+) -> List[Dict[str, Any]]:
+    """Active NDBC stations (buoys, fixed platforms, DART tsunameters …) near a point."""
+    lat_f, lng_f = _validate_lat_lng(lat, lng)
+    radius_f = _validate_radius_km(radius_km)
+    limit = _validate_limit(limit)
+    hits = []
+    for b in load_world_buoys()["buoys"]:
+        if dart_only and not b["dart"]:
+            continue
+        dist = haversine_km(lat_f, lng_f, b["lat"], b["lon"])
+        if dist <= radius_f:
+            entry = _station(b)
+            entry["distanceKm"] = round(dist, 1)
+            hits.append(entry)
+    hits.sort(key=lambda s: s["distanceKm"])
+    return hits[:limit]

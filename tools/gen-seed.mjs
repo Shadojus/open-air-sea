@@ -1,9 +1,11 @@
-// Regenerates data/seed.json from the curated station lists below (deterministic).
+// Regenerates data/seed.json from the curated station lists below (deterministic) and copies it
+// to docs/ and the Python package, which both ship their own copy.
 import { writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
+import { loadWorldBuoys } from '../src/index.mjs';
 
-// [id, name, lat, lng, region]
+// [id, name, lat, lng, region] — positions are replaced by the NDBC station catalog where it lists the id.
 const B = [
   ['41001', 'East Hatteras', 34.70, -72.73, 'Atlantic'], ['41002', 'South Hatteras', 31.76, -74.84, 'Atlantic'],
   ['41004', 'Edisto', 32.50, -79.10, 'Atlantic'], ['41008', 'Grays Reef', 31.40, -80.87, 'Atlantic'],
@@ -76,7 +78,10 @@ const A = [
 
 const rnd = (s) => { let x = s >>> 0; return () => ((x = (x * 1664525 + 1013904223) >>> 0) / 4294967296); };
 const r = rnd(20260101);
-const buoys = B.map(([id, name, lat, lng, region]) => {
+const catalog = new Map(loadWorldBuoys().buoys.map((b) => [b.id, b]));
+const buoys = B.map(([id, name, lat0, lng0, region]) => {
+  const st = catalog.get(id);
+  const lat = st ? +st.lat.toFixed(3) : lat0, lng = st ? +st.lon.toFixed(3) : lng0;
   const polar = Math.abs(lat) > 40, warm = lat < 30;
   const wave = +(0.6 + r() * (polar ? 3.2 : 1.8)).toFixed(1);
   return {
@@ -96,9 +101,11 @@ const aircraft = A.map(([hex, flight, lat, lng, altBaroFt, groundSpeedKt, trackD
 
 const out = {
   version: 1,
-  note: 'Seed snapshot: real NDBC/CO-OPS station ids and positions; observations and aircraft are illustrative samples, tide model is a single-constituent M2 approximation (use live mode for real predictions).',
+  note: 'Seed snapshot: real NDBC/CO-OPS station ids and positions; observations and aircraft are illustrative samples, tide ranges and phases are rough estimates for a single-constituent M2 model (use live mode for real data).',
   buoys, tideStations, aircraft,
 };
-const here = dirname(fileURLToPath(import.meta.url));
-writeFileSync(join(here, '..', 'data', 'seed.json'), JSON.stringify(out, null, 1) + '\n');
+const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+for (const dir of ['data', 'docs', join('python', 'shadojus_air_sea')]) {
+  writeFileSync(join(root, dir, 'seed.json'), JSON.stringify(out, null, 1) + '\n');
+}
 console.log(`buoys=${buoys.length} tides=${tideStations.length} aircraft=${aircraft.length}`);

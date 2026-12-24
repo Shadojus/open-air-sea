@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "shadojus-air-sea"
-version = "0.1.0"
-description = "Zero-dependency Python toolkit for ADS-B aircraft, NOAA NDBC buoys, and M2 harmonic tide predictions."
+version = "0.2.0"
+description = "Zero-dependency Python toolkit for ADS-B aircraft, NOAA NDBC buoys, tide predictions and bundled airport and station catalogs."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.9"
 dependencies = []
-keywords = ["adsb", "aviation", "ndbc", "buoy", "tides", "maritime", "oceanography"]
+keywords = ["adsb", "aviation", "airports", "ndbc", "buoy", "tides", "maritime", "oceanography"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
@@ -31,4 +31,4 @@ where = ["."]
 include = ["shadojus_air_sea*"]
 
 [tool.setuptools.package-data]
-shadojus_air_sea = ["seed.json"]
+shadojus_air_sea = ["seed.json", "airports-world.json.gz", "buoys-world.json.gz"]
