@@ -124,8 +124,9 @@ test('buoys and observations', async () => {
 test('tides: coops parse, harmonic model', async () => {
   const coops = { predictions: [{ t: '2026-11-28 03:12', v: '1.234', type: 'H' }, { t: '2026-11-28 09:20', v: '-0.100', type: 'L' }] };
   assert.deepEqual(parseCoops(coops)[0], { time: '2026-11-28T03:12:00Z', type: 'H', heightM: 1.234 });
-  const live = await getTidePredictions('8518750', { live: true, fetchImpl: mkFetch(coops) });
+  const live = await getTidePredictions('8518750', { live: true, fetchImpl: mkFetch(coops), now: Date.parse('2026-11-28T00:00:00Z') });
   assert.equal(live.source, 'noaa-coops');
+  assert.equal(live.predictions.length, 2);
   const st = seed.tideStations[0];
   const ex = tideExtremes(st, 1_800_000_000, 48);
   assert.ok(ex.length >= 7 && ex.length <= 9);
@@ -182,7 +183,7 @@ test('HTTP server contract', async () => {
     assert.equal(acJson.isLive, false);
     assert.equal(acJson.fallback, false);
     assert.equal(acJson.liveError, null);
-    assert.equal((await (await get('/v1/sources')).json()).sources.length, 3);
+    assert.equal((await (await get('/v1/sources')).json()).sources.length, 6);
     assert.equal((await get('/nope')).status, 404);
     assert.equal((await fetch(base + '/health', { method: 'POST' })).status, 405);
   } finally { server.close(); }
@@ -202,7 +203,7 @@ test('MCP handshake and tools (in-process)', async () => {
   assert.equal(init.result.protocolVersion, '2024-11-05');
   assert.equal(await handle({ jsonrpc: '2.0', method: 'notifications/initialized' }), null);
   const list = await handle({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
-  assert.equal(list.result.tools.length, 5);
+  assert.equal(list.result.tools.length, 8);
   const call = await handle({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'buoys_near', arguments: { lat: 40.5, lng: -69.5, limit: 1 } } });
   assert.equal(JSON.parse(call.result.content[0].text)[0].id, '44008');
   assert.equal((await handle({ jsonrpc: '2.0', id: 4, method: 'nope' })).error.code, -32601);
@@ -237,9 +238,9 @@ test('CLI supports comma & space coords, boolean flags in any position, and self
   });
 
   const acSpace = await runCli(['aircraft', '40.9', '-73.2', '--radius-nm', '100', '--json']);
-  assert.ok(Array.isArray(acSpace) && acSpace.length > 0);
+  assert.ok(acSpace.count > 0 && acSpace.aircraft.length === acSpace.count);
   const acComma = await runCli(['--json', 'aircraft', '40.9,-73.2', '--radius-nm', '100']);
-  assert.equal(acComma.length, acSpace.length);
+  assert.deepEqual(acComma, acSpace);
 
   const buoysComma = await runCli(['buoys', '40.5,-69.5', '--limit', '2', '--json']);
   assert.equal(buoysComma[0].id, '44008');

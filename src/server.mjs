@@ -1,13 +1,13 @@
 import http from 'node:http';
-import { realpathSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { isIP, isIPv6 } from 'node:net';
-import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
-  aircraftNear, buoysNear, getBuoyObservation, tideStationsNear, getTidePredictions, sources, seed,
+  aircraftNear, aircraftReport, buoysNear, getBuoyObservation, tideStationsNear, getTidePredictions,
+  airportsNear, searchAirports, ndbcStationsNear, loadWorldAirports, loadWorldBuoys, sources, seed, VERSION,
 } from './index.mjs';
+import { isMain } from './is-main.mjs';
 
-export const VERSION = '0.1.0';
+export { VERSION };
 
 /** Fixed-window limiter keyed by client; IPv6 clients are bucketed by /64. */
 export class RateLimiter {
@@ -72,25 +72,48 @@ export class LiveGate {
   }
 }
 
-const qp = (p) => ({
-  schema: { type: 'number' }, name: p, in: 'query', required: true,
-});
 export function openApiSpec() {
-  const ok = (d) => ({ 200: { description: d, content: { 'application/json': { schema: { type: 'object' } } } }, 414: { description: 'URL longer than 2048 characters' }, 429: { description: 'Rate limited' }, 503: { description: 'Too many parallel live lookups' } });
-  const live = { name: 'live', in: 'query', schema: { type: 'boolean' }, description: 'Use live upstream (falls back to seed).' };
-  const id = { name: 'id', in: 'path', required: true, schema: { type: 'string' } };
+  const json = (description) => ({ description, content: { 'application/json': { schema: { type: 'object' } } } });
+  const error = (description) => ({ description, content: { 'application/json': { schema: { $ref: '#/components/schemas/Error' } } } });
+  const common = {
+    405: error('Only GET, HEAD and OPTIONS are allowed'),
+    414: error('URL longer than 2048 characters'),
+    429: error('Rate limited; see Retry-After'),
+  };
+  const ok = (d) => ({ 200: json(d), ...common });
+  const okParams = (d) => ({ 200: json(d), 400: error('Missing or invalid parameter'), ...common });
+  const okLive = (d) => ({ ...okParams(d), 503: error('Too many parallel live lookups; see Retry-After') });
+  const q = (name, schema, extra = {}) => ({ name, in: 'query', schema, ...extra });
+  const point = [
+    q('lat', { type: 'number', minimum: -90, maximum: 90 }, { required: true }),
+    q('lng', { type: 'number', minimum: -180, maximum: 180 }, { required: true }),
+  ];
+  const radiusKm = (d) => q('radiusKm', { type: 'number', minimum: 0, maximum: 20000, default: d });
+  const limit = (d) => q('limit', { type: 'integer', minimum: 1, maximum: 500, default: d });
+  const live = q('live', { type: 'boolean', default: false }, { description: 'Ask the upstream source. Without it, or when the upstream fails, bundled sample data is returned; check isLive and fallback.' });
+  const id = { name: 'id', in: 'path', required: true, schema: { type: 'string', pattern: '^[A-Za-z0-9]{3,10}$' } };
+  const get = (summary, parameters, responses) => ({ get: { summary, ...(parameters.length ? { parameters } : {}), responses } });
   return {
     openapi: '3.1.0',
-    info: { title: 'Open Air-Sea API', version: VERSION, license: { name: 'MIT', identifier: 'MIT' }, description: 'ADS-B aircraft, NDBC wave buoys and harmonic tides.' },
+    info: {
+      title: 'Open Air-Sea API', version: VERSION, license: { name: 'MIT', identifier: 'MIT' },
+      description: 'ADS-B aircraft, NDBC buoy observations, tide predictions and bundled airport and station catalogs. Not for navigation.',
+    },
     paths: {
-      '/health': { get: { summary: 'Health', responses: ok('OK') } },
-      '/openapi.json': { get: { summary: 'This document', responses: ok('OpenAPI') } },
-      '/v1/sources': { get: { summary: 'Upstream sources & licenses', responses: ok('Sources') } },
-      '/v1/aircraft/near': { get: { summary: 'ADS-B aircraft near a point', parameters: [qp('lat'), qp('lng'), { name: 'radiusNm', in: 'query', schema: { type: 'number', default: 50 } }, live], responses: ok('Aircraft') } },
-      '/v1/buoys/near': { get: { summary: 'NDBC buoys near a point', parameters: [qp('lat'), qp('lng'), { name: 'radiusKm', in: 'query', schema: { type: 'number', default: 300 } }, { name: 'limit', in: 'query', schema: { type: 'integer', default: 10 } }], responses: ok('Buoys') } },
-      '/v1/buoys/{id}': { get: { summary: 'Buoy observation', parameters: [id, live], responses: { ...ok('Observation'), 404: { description: 'Unknown station' } } } },
-      '/v1/tides/near': { get: { summary: 'Tide stations near a point', parameters: [qp('lat'), qp('lng'), { name: 'radiusKm', in: 'query', schema: { type: 'number', default: 300 } }, { name: 'limit', in: 'query', schema: { type: 'integer', default: 10 } }], responses: ok('Stations') } },
-      '/v1/tides/{id}': { get: { summary: 'High/low tide predictions', parameters: [id, live], responses: { ...ok('Predictions'), 404: { description: 'Unknown station' } } } },
+      '/health': get('Health', [], ok('OK')),
+      '/openapi.json': get('This document', [], ok('OpenAPI')),
+      '/v1/sources': get('Upstream sources & licenses', [], ok('Sources')),
+      '/v1/aircraft/near': get('ADS-B aircraft near a point', [...point, q('radiusNm', { type: 'number', minimum: 1, maximum: 250, default: 50 }), live], okLive('Aircraft')),
+      '/v1/buoys/near': get('Seed NDBC buoys near a point', [...point, radiusKm(300), limit(10)], okParams('Buoys')),
+      '/v1/buoys/{id}': get('Buoy observation', [id, live], { ...okLive('Observation'), 404: error('Unknown station') }),
+      '/v1/tides/near': get('Seed CO-OPS tide stations near a point', [...point, radiusKm(300), limit(10)], okParams('Stations')),
+      '/v1/tides/{id}': get('High/low tide predictions for the next 48 hours', [id, live], { ...okLive('Predictions'), 404: error('Unknown station') }),
+      '/v1/stations/near': get('Active NDBC stations near a point (bundled catalog)', [...point, radiusKm(500), limit(20), q('dart', { type: 'boolean', default: false }, { description: 'Only DART tsunami stations.' })], okParams('Stations')),
+      '/v1/airports/near': get('Airports near a point (bundled OurAirports catalog)', [...point, radiusKm(150), limit(20)], okParams('Airports')),
+      '/v1/airports/search': get('Search airports by code, name, city or country', [q('q', { type: 'string' }), q('country', { type: 'string' }, { description: 'ISO 3166-1 alpha-2 code.' }), limit(25)], okParams('Airports')),
+    },
+    components: {
+      schemas: { Error: { type: 'object', required: ['error'], properties: { error: { type: 'string' } } } },
     },
   };
 }
@@ -135,7 +158,8 @@ export function createApp({ fetchImpl, limiter = new RateLimiter(), liveGate = n
       const url = parse(() => new URL(req.url, 'http://x'), 'url');
       const path = stripTrailingSlashes(url.pathname) || '/';
       const q = url.searchParams;
-      const live = allowLive && /^(1|true)$/i.test(q.get('live') ?? '');
+      const flag = (k) => /^(1|true)$/i.test(q.get(k) ?? '');
+      const live = allowLive && flag('live');
       const opt = (k, d) => (q.has(k) && String(q.get(k)).trim() !== '' ? q.get(k) : d);
       const reqCoord = (k) => {
         const v = q.get(k);
@@ -147,20 +171,33 @@ export function createApp({ fetchImpl, limiter = new RateLimiter(), liveGate = n
       const guard = (fn) => { try { return fn(); } catch (e) { if (e instanceof RangeError) throw new HttpError(400, e.message); throw e; } };
       const guardA = async (key, fn) => { try { return await (live ? liveGate.run(key, fn) : fn()); } catch (e) { if (e instanceof RangeError) throw new HttpError(400, e.message); throw e; } };
 
-      if (path === '/health') return send(200, { ok: true, version: VERSION, buoys: seed.buoys.length, tideStations: seed.tideStations.length });
+      if (path === '/health') {
+        return send(200, {
+          ok: true, version: VERSION, buoys: seed.buoys.length, tideStations: seed.tideStations.length,
+          airports: loadWorldAirports().airports.length, ndbcStations: loadWorldBuoys().buoys.length,
+        });
+      }
       if (path === '/openapi.json') return send(200, openApiSpec());
       if (path === '/v1/sources') return send(200, sources);
       if (path === '/v1/aircraft/near') {
         const lat = reqCoord('lat'), lng = reqCoord('lng');
         const radiusNm = opt('radiusNm', 50);
         const aircraft = await guardA(`aircraft ${Number(lat)} ${Number(lng)} ${Number(radiusNm)}`, () => aircraftNear(lat, lng, { radiusNm, live, fetchImpl }));
-        return send(200, {
-          count: aircraft.length,
-          isLive: Boolean(aircraft.isLive),
-          fallback: Boolean(aircraft.fallback),
-          liveError: aircraft.liveError ?? null,
-          aircraft,
-        });
+        return send(200, aircraftReport(aircraft));
+      }
+      if (path === '/v1/stations/near') {
+        const lat = reqCoord('lat'), lng = reqCoord('lng');
+        const stations = guard(() => ndbcStationsNear(lat, lng, { radiusKm: opt('radiusKm', 500), limit: opt('limit', 20), dartOnly: flag('dart') }));
+        return send(200, { count: stations.length, stations });
+      }
+      if (path === '/v1/airports/near') {
+        const lat = reqCoord('lat'), lng = reqCoord('lng');
+        const airports = guard(() => airportsNear(lat, lng, { radiusKm: opt('radiusKm', 150), limit: opt('limit', 20) }));
+        return send(200, { count: airports.length, airports });
+      }
+      if (path === '/v1/airports/search') {
+        const airports = guard(() => searchAirports(q.get('q') ?? '', { country: q.get('country') ?? '', limit: opt('limit', 25) }));
+        return send(200, { count: airports.length, airports });
       }
       if (path === '/v1/buoys/near') {
         const lat = reqCoord('lat'), lng = reqCoord('lng');
@@ -188,6 +225,7 @@ export function createApp({ fetchImpl, limiter = new RateLimiter(), liveGate = n
       throw new HttpError(404, 'not found');
     } catch (e) {
       if (e instanceof HttpError) return send(e.status, { error: e.message }, e.headers);
+      console.error(e); // the client only learns "internal error"; the cause belongs in the log
       return send(500, { error: 'internal error' });
     }
   };
@@ -200,19 +238,16 @@ export function createServer(opts = {}) {
   return server;
 }
 
-const isMain = (() => {
-  if (!process.argv[1]) return false;
-  try {
-    return (
-      pathToFileURL(realpathSync(process.argv[1])).href ===
-      pathToFileURL(realpathSync(fileURLToPath(import.meta.url))).href
-    );
-  } catch {
-    return false;
-  }
-})();
-
-if (isMain) {
-  const port = Number(process.env.PORT ?? 8787), host = process.env.HOST ?? '127.0.0.1';
-  createServer({ trustProxy: process.env.TRUST_PROXY }).listen(port, host, () => console.log(`open-air-sea on http://${host}:${port}`));
+/** Start the server from PORT, HOST and TRUST_PROXY (or explicit overrides). */
+export function serve({ port = process.env.PORT ?? 8787, host = process.env.HOST ?? '127.0.0.1', trustProxy = process.env.TRUST_PROXY, log = console.log } = {}) {
+  const p = Number(port);
+  if (!Number.isInteger(p) || p < 0 || p > 65535) throw new RangeError('port must be an integer in [0, 65535]');
+  const server = createServer({ trustProxy });
+  server.listen(p, host, () => {
+    const name = host.includes(':') ? `[${host}]` : host;
+    log(`open-air-sea on http://${name}:${server.address().port}`);
+  });
+  return server;
 }
+
+if (isMain(import.meta.url)) serve();

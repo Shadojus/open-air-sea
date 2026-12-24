@@ -1,7 +1,7 @@
 {
   "name": "@shadojus/open-air-sea",
-  "version": "0.1.0",
-  "description": "Zero-dependency ADS-B aircraft transponders (ADSB.lol), NOAA NDBC wave buoys and harmonic tides: library, REST API, CLI and MCP server.",
+  "version": "0.2.0",
+  "description": "Zero-dependency ADS-B aircraft transponders (ADSB.lol), NOAA NDBC wave buoys, tide predictions and bundled airport and station catalogs: library, REST API, CLI and MCP server.",
   "type": "module",
   "main": "src/index.mjs",
   "types": "src/index.d.ts",
@@ -14,7 +14,8 @@
     "build-data": "node tools/build-data.mjs"
   },
   "engines": { "node": ">=22.5" },
-  "keywords": ["adsb", "aircraft", "ndbc", "buoy", "tides", "noaa", "mcp", "waves"],
+  "keywords": ["adsb", "aircraft", "airports", "ndbc", "buoy", "tides", "noaa", "mcp", "waves"],
+  "repository": { "type": "git", "url": "git+https://github.com/Shadojus/open-air-sea.git" },
   "license": "MIT",
   "dependencies": {}
 }
