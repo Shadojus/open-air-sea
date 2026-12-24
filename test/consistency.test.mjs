@@ -10,7 +10,7 @@ import {
   airportsNear, searchAirports, ndbcStationsNear, worldBuoysNear, loadWorldAirports, loadWorldBuoys,
 } from '../src/index.mjs';
 import { createServer, openApiSpec, RateLimiter } from '../src/server.mjs';
-import { handle, TOOLS } from '../src/mcp.mjs';
+import { handle, callTool, TOOLS } from '../src/mcp.mjs';
 import { buildAirports, buildStations, parseCsv } from '../tools/gen-world.mjs';
 
 const read = (p) => readFileSync(p, 'utf8');
@@ -150,24 +150,39 @@ test('REST: every documented path answers, every answered path is documented', a
 
 test('MCP: aircraft keep their live flags, unknown stations and bad input are tool errors', async () => {
   const call = async (name, args) => (await handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } })).result;
-  const ac = JSON.parse((await call('aircraft_near', { lat: 40.9, lng: -73.2, radiusNm: 100 })).content[0].text);
+  const ac = JSON.parse((await call('aircraft_near', { lat: 40.9, lng: -73.2, radiusNm: 100, live: false })).content[0].text);
   assert.deepEqual([ac.isLive, ac.fallback, ac.count > 0], [false, false, true]);
   assert.equal(JSON.parse((await call('airport_search', { query: 'lhr', limit: 1 })).content[0].text)[0].icao, 'EGLL');
   assert.equal(JSON.parse((await call('airports_near', { lat: 48.35, lng: 11.78, limit: 1 })).content[0].text)[0].iata, 'MUC');
   assert.ok(JSON.parse((await call('ndbc_stations_near', { lat: 20, lng: -157, dartOnly: true })).content[0].text).every((s) => s.dart));
-  for (const [name, args] of [['buoy_observation', { stationId: 'ZZZZZ' }], ['tide_predictions', { stationId: '0000000' }], ['buoys_near', {}], ['aircraft_near', 'x']]) {
+  for (const [name, args] of [['buoy_observation', { stationId: 'ZZZZZ', live: false }], ['tide_predictions', { stationId: '0000000', live: false }], ['buoys_near', {}], ['aircraft_near', 'x']]) {
     const r = await call(name, args);
     assert.equal(r.isError, true, name);
     assert.doesNotMatch(r.content[0].text, /internal error/);
   }
   for (const t of TOOLS) assert.ok(t.description.length > 20 && t.inputSchema.type === 'object', t.name);
   // Any JSON value in any argument is either accepted or refused with a message, never "internal error".
-  const base = { lat: 1, lng: 2, stationId: '44008', query: 'a' };
-  for (const t of TOOLS) for (const k of Object.keys(t.inputSchema.properties)) for (const v of [null, 1, 'x', [], {}, true, [1], { toString: 1 }, '\u0000']) {
+  const base = { lat: 1, lng: 2, stationId: '44008', query: 'a', live: false };
+  for (const t of TOOLS) for (const k of Object.keys(t.inputSchema.properties).filter((k) => k !== 'live')) for (const v of [null, 1, 'x', [], {}, true, [1], { toString: 1 }, '\u0000']) {
     const r = await call(t.name, { ...base, [k]: v });
     if (r.isError) assert.doesNotMatch(r.content[0].text, /internal error/, `${t.name} ${k}=${JSON.stringify(v)}`);
   }
   assert.equal((await call('buoys_near', { lat: [1], lng: 2 })).isError, true);
+});
+
+test('MCP asks the upstream unless live is false', async () => {
+  const urls = [];
+  const fetchImpl = async (u) => { urls.push(new URL(u).hostname); throw new Error('offline'); };
+  const ac = await callTool('aircraft_near', { lat: 40.9, lng: -73.2 }, { fetchImpl });
+  assert.deepEqual([ac.isLive, ac.fallback, ac.liveError], [false, true, 'offline']);
+  assert.equal((await callTool('buoy_observation', { stationId: '44008' }, { fetchImpl })).fallback, true);
+  assert.equal((await callTool('tide_predictions', { stationId: '8518750' }, { fetchImpl })).fallback, true);
+  assert.deepEqual(urls, ['api.adsb.lol', 'www.ndbc.noaa.gov', 'api.tidesandcurrents.noaa.gov']);
+  for (const off of [false]) {
+    assert.equal((await callTool('aircraft_near', { lat: 40.9, lng: -73.2, live: off }, { fetchImpl })).fallback, false);
+  }
+  assert.equal(urls.length, 3);
+  for (const t of TOOLS.filter((x) => x.inputSchema.properties.live)) assert.equal(t.inputSchema.properties.live.default, true, t.name);
 });
 
 test('CLI: usage errors exit 2, bad input and unknown stations exit 1', () => {

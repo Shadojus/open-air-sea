@@ -77,7 +77,7 @@ REST (GET, JSON, CORS open):
 
 Responses carry `ETag` (`If-None-Match` → `304`). Errors are `{ "error": "…" }`: `400` invalid or missing parameter, `404` unknown path or station, `414` URL over 2048 characters, `429` + `Retry-After` per-client rate limit (IPv6 clients bucketed by `/64`), `503` + `Retry-After` too many parallel live lookups.
 
-MCP tools: `aircraft_near`, `buoys_near`, `buoy_observation`, `tide_stations_near`, `tide_predictions`, `ndbc_stations_near`, `airports_near`, `airport_search`. `aircraft_near` returns `{ count, isLive, fallback, liveError, aircraft }`, like the REST API and the CLI.
+MCP tools: `aircraft_near`, `buoys_near`, `buoy_observation`, `tide_stations_near`, `tide_predictions`, `ndbc_stations_near`, `airports_near`, `airport_search`. `aircraft_near` returns `{ count, isLive, fallback, liveError, aircraft }`, like the REST API and the CLI. Unlike the library, REST and CLI, the MCP tools ask the upstream by default (an assistant asking for aircraft wants the real ones); pass `live: false` for the bundled samples.
 
 ## Security
 

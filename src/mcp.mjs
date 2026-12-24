@@ -10,18 +10,18 @@ import { isMain } from './is-main.mjs';
 const latlng = { lat: { type: 'number', minimum: -90, maximum: 90 }, lng: { type: 'number', minimum: -180, maximum: 180 } };
 const radiusKm = { type: 'number', minimum: 0, maximum: 20000 };
 const limit = { type: 'integer', minimum: 1, maximum: 500 };
-const live = { type: 'boolean', description: 'true: ask the upstream source. false (default) or upstream failure: bundled sample data; check isLive and fallback in the result.' };
+const live = { type: 'boolean', default: true, description: 'true (default): ask the upstream source; if it fails, bundled sample data is returned with fallback=true and liveError. false: bundled sample data only, no network. Check isLive in the result.' };
 const tool = (name, description, properties, required) => ({ name, description, inputSchema: { type: 'object', properties, required } });
 export const TOOLS = [
-  tool('aircraft_near', 'ADS-B aircraft near a point (ADSB.lol, ODbL). Pass live=true for real traffic; without it the result is an illustrative sample.',
+  tool('aircraft_near', 'Live ADS-B aircraft near a point (ADSB.lol, ODbL). Returns { count, isLive, fallback, liveError, aircraft }; when isLive is false the aircraft are an illustrative sample, not real traffic.',
     { ...latlng, radiusNm: { type: 'number', minimum: 1, maximum: 250 }, live }, ['lat', 'lng']),
-  tool('buoys_near', 'NOAA NDBC wave buoys near a point, from the bundled seed list with sample observations. Use buoy_observation with live=true for a real reading.',
+  tool('buoys_near', 'NOAA NDBC wave buoys near a point, from the bundled seed list; the observations in this list are samples. Use buoy_observation for a real reading.',
     { ...latlng, radiusKm, limit }, ['lat', 'lng']),
-  tool('buoy_observation', 'Latest wave, wind, water temperature and pressure for an NDBC station. Pass live=true for the real reading; without it the values are samples.',
+  tool('buoy_observation', 'Latest wave, wind, water temperature and pressure for an NDBC station, live from NOAA. When isLive is false the values are samples, not measurements.',
     { stationId: { type: 'string' }, live }, ['stationId']),
   tool('tide_stations_near', 'NOAA CO-OPS tide stations near a point (bundled seed list).',
     { ...latlng, radiusKm, limit }, ['lat', 'lng']),
-  tool('tide_predictions', 'High and low tides for the next 48 hours. Pass live=true for NOAA predictions (datum MLLW); without it a rough single-constituent M2 estimate around mean sea level.',
+  tool('tide_predictions', 'High and low tides for the next 48 hours, live NOAA predictions (datum MLLW). When isLive is false it is a rough single-constituent M2 estimate around mean sea level.',
     { stationId: { type: 'string' }, live }, ['stationId']),
   tool('ndbc_stations_near', 'Active NDBC stations worldwide near a point (bundled catalog: buoys, fixed platforms, DART tsunami stations).',
     { ...latlng, radiusKm, limit, dartOnly: { type: 'boolean' } }, ['lat', 'lng']),
@@ -33,13 +33,16 @@ export const TOOLS = [
 
 const unknownStation = (id) => { throw new RangeError(`unknown station: ${String(id).slice(0, 20)}`); };
 
-async function callTool(name, a = {}) {
+/** `fetchImpl` is for tests; the server itself always uses the global fetch. */
+export async function callTool(name, a = {}, { fetchImpl } = {}) {
+  // An assistant asking about aircraft or waves wants the real ones: live unless switched off.
+  const liveOpts = { live: a.live !== false, fetchImpl };
   switch (name) {
-    case 'aircraft_near': return aircraftReport(await aircraftNear(a.lat, a.lng, { radiusNm: a.radiusNm ?? 50, live: a.live === true }));
+    case 'aircraft_near': return aircraftReport(await aircraftNear(a.lat, a.lng, { radiusNm: a.radiusNm ?? 50, ...liveOpts }));
     case 'buoys_near': return buoysNear(a.lat, a.lng, { radiusKm: a.radiusKm ?? 300, limit: a.limit ?? 10 });
-    case 'buoy_observation': return (await getBuoyObservation(a.stationId, { live: a.live === true })) ?? unknownStation(a.stationId);
+    case 'buoy_observation': return (await getBuoyObservation(a.stationId, liveOpts)) ?? unknownStation(a.stationId);
     case 'tide_stations_near': return tideStationsNear(a.lat, a.lng, { radiusKm: a.radiusKm ?? 300, limit: a.limit ?? 10 });
-    case 'tide_predictions': return (await getTidePredictions(a.stationId, { live: a.live === true })) ?? unknownStation(a.stationId);
+    case 'tide_predictions': return (await getTidePredictions(a.stationId, liveOpts)) ?? unknownStation(a.stationId);
     case 'ndbc_stations_near': return ndbcStationsNear(a.lat, a.lng, { radiusKm: a.radiusKm ?? 500, limit: a.limit ?? 20, dartOnly: a.dartOnly === true });
     case 'airports_near': return airportsNear(a.lat, a.lng, { radiusKm: a.radiusKm ?? 150, limit: a.limit ?? 20 });
     case 'airport_search': return searchAirports(a.query ?? '', { country: a.country ?? '', limit: a.limit ?? 25 });
