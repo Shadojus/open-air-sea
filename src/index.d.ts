@@ -39,6 +39,8 @@ export interface Source {
   host?: string;
   /** Present on bundled catalogs: the file under `data/`. */
   bundled?: string;
+  /** Present on bundled catalogs: the day (UTC) the file was fetched, YYYY-MM-DD. */
+  updatedAt?: string;
   fields: string[];
 }
 

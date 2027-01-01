@@ -42,6 +42,13 @@ test('sources: live hosts form the allowlist in Node and Python, bundled files e
   for (const s of sources.sources) assert.ok(readme.includes(s.attribution.split(' ')[0]) && readme.includes(s.license), `README names ${s.id} and its license`);
 });
 
+test('sources: updatedAt of the bundled catalogs is the day they were fetched, and the README names it', () => {
+  const day = (id) => sources.sources.find((s) => s.id === id).updatedAt;
+  assert.equal(day('ourairports'), loadWorldAirports().harvestedAt.slice(0, 10));
+  assert.equal(day('noaa-ndbc-stations'), loadWorldBuoys().harvestedAt.slice(0, 10));
+  for (const id of ['ourairports', 'noaa-ndbc-stations']) assert.ok(read('README.md').includes(day(id)), id);
+});
+
 test('copies of bundled data are byte-identical', () => {
   const same = (a, b) => assert.ok(readFileSync(a).equals(readFileSync(b)), `${b} differs from ${a}`);
   same('data/seed.json', 'docs/seed.json');
