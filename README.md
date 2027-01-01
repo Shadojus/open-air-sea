@@ -15,7 +15,7 @@ Zero-dependency **ADS-B aircraft transponders**, **NOAA NDBC wave buoys**, **tid
 | [OurAirports](https://ourairports.com/data/) | bundled catalog: 6,164 airports in 237 countries | Public Domain |
 | [Natural Earth](https://www.naturalearthdata.com/about/terms-of-use/) 1:50m land and lakes | coastlines in `docs/land.json` | Public Domain |
 
-The same list is machine-readable in [`data/SOURCES.json`](data/SOURCES.json) and at `/v1/sources`.
+Both bundled catalogs were fetched on 2026-11-29. The same list is machine-readable in [`data/SOURCES.json`](data/SOURCES.json) and at `/v1/sources`.
 
 **Without `live`, nothing is measured.** The seed holds 62 real NDBC buoys and 42 real CO-OPS tide stations (ids and positions), but their observations and the 16 aircraft are illustrative samples, and seed tides are a rough single-constituent M2 estimate around mean sea level. Ask for `live: true` to get real data. Every live answer says what you got: `isLive` is true when it came from the upstream; `fallback` is true when live was requested, failed (`liveError`) and sample data was returned instead. **Not for navigation.**
 

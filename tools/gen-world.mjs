@@ -114,5 +114,6 @@ if (isMain(import.meta.url)) {
   writeCatalog('airports-world.json.gz', airports);
   writeCatalog('buoys-world.json.gz', stations);
   console.log(`airports=${airports.totalAirports} countries=${airports.totalCountries} stations=${stations.totalBuoys} dart=${stations.dartBuoys}`);
+  console.log('Now set updatedAt in data/SOURCES.json and the date in README.md to ' + now.slice(0, 10) + '.');
   console.log('Now run: node tools/gen-seed.mjs   (seed buoy positions come from the station catalog)');
 }
