@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from typing import Any, List, Optional, Tuple
 
@@ -112,8 +113,27 @@ def _run(args: argparse.Namespace) -> Any:
     return airports_near(lat, lng, **near)
 
 
+_NEG_COORD_PAIR_RE = re.compile(r"^(-(?:\d+(?:\.\d+)?|\.\d+))\s*,\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+))$")
+_COORD_COMMANDS = frozenset({"aircraft", "buoys", "tides", "stations", "airports"})
+
+
+def _normalize_argv(argv: Optional[List[str]]) -> List[str]:
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    cmd = next((t for t in tokens if not t.startswith("-")), None)
+    if cmd not in _COORD_COMMANDS:
+        return tokens
+    out: List[str] = []
+    for tok in tokens:
+        m = _NEG_COORD_PAIR_RE.match(tok.strip())
+        if m:
+            out.extend((m.group(1), m.group(2)))
+        else:
+            out.append(tok)
+    return out
+
+
 def main(argv: Optional[List[str]] = None) -> int:
-    args = build_parser().parse_args(argv)
+    args = build_parser().parse_args(_normalize_argv(argv))
     try:
         result = _run(args)
     except ValueError as exc:

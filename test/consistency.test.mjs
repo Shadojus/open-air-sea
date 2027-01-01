@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { readFileSync, existsSync } from 'node:fs';
 import {
   VERSION, ALLOWED_HOSTS, TIDE_WINDOW_HOURS, sources, seed, aircraftNear, aircraftReport, getBuoyObservation, getTidePredictions,
-  airportsNear, searchAirports, ndbcStationsNear, worldBuoysNear, loadWorldAirports, loadWorldBuoys,
+  airportsNear, searchAirports, ndbcStationsNear, worldBuoysNear, loadWorldAirports, loadWorldBuoys, parseCoops,
 } from '../src/index.mjs';
 import { createServer, openApiSpec, RateLimiter } from '../src/server.mjs';
 import { handle, callTool, TOOLS } from '../src/mcp.mjs';
@@ -249,4 +249,24 @@ test('gen-world builds both catalogs from the upstream file formats', () => {
   assert.deepEqual([s.totalBuoys, s.dartBuoys], [2, 1]);
   assert.deepEqual(s.buoys[0], { id: '0Y2W3', n: 'Sturgeon Bay', lat: 44.794, lon: -87.313, o: 'U.S.C.G.', p: 'IOOS Partners', t: 'fixed', met: 1, cur: 0, wq: 0, dart: 0 });
   assert.equal(s.buoys[1].n, 'SOUTHEAST TOKYO & more');
+});
+
+test('parseCoops drops empty, null and boolean heights instead of turning them into 0 m', () => {
+  const preds = parseCoops({
+    predictions: [
+      { t: '2026-11-28 06:00', v: '', type: 'H' },
+      { t: '2026-11-28 12:00', v: null, type: 'L' },
+      { t: '2026-11-28 15:00', v: false, type: 'H' },
+      { t: '2026-11-28 18:00', v: '1.25', type: 'H' },
+    ],
+  });
+  assert.deepEqual(preds, [{ time: '2026-11-28T18:00:00Z', type: 'H', heightM: 1.25 }]);
+});
+
+test('Node and Python CLIs both accept southern-hemisphere comma coordinates', { skip: !python && 'python not installed' }, () => {
+  const args = ['airports', '-33.86,151.21', '--limit', '2'];
+  const node = cli(args), py = pyCli(args);
+  assert.equal(node.status, 0, node.stderr);
+  assert.equal(py.status, 0, py.stderr);
+  assert.deepEqual(JSON.parse(py.stdout), JSON.parse(node.stdout));
 });
