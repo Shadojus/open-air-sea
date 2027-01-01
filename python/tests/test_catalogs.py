@@ -121,6 +121,19 @@ class CliTests(unittest.TestCase):
         self.assertEqual(run_cli("buoys", "95", "0")[0], 1)
         self.assertEqual(run_cli("airport")[0], 1)
 
+    def test_southern_hemisphere_comma_coords_and_coops_booleans(self):
+        rc, out, err = run_cli("airports", "-33.86,151.21", "--limit", "1")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out)[0]["iata"], "SYD")
+        preds = core.parse_coops({
+            "predictions": [
+                {"t": "2026-11-28 06:00", "v": "", "type": "H"},
+                {"t": "2026-11-28 12:00", "v": True, "type": "H"},
+                {"t": "2026-11-28 18:00", "v": "1.25", "type": "H"},
+            ]
+        })
+        self.assertEqual(preds, [{"time": "2026-11-28T18:00:00Z", "type": "H", "heightM": 1.25}])
+
 
 if __name__ == "__main__":
     unittest.main()

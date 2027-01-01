@@ -445,9 +445,12 @@ def parse_coops(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
     for p in preds:
         if not isinstance(p, dict):
             continue
+        raw_v = p.get("v")
+        if isinstance(raw_v, bool):
+            continue
         try:
-            height = round(float(p["v"]), 3)
-        except (KeyError, TypeError, ValueError):
+            height = round(float(raw_v), 3)
+        except (TypeError, ValueError):
             continue
         if not math.isfinite(height):
             continue

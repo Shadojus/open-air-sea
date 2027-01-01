@@ -170,11 +170,15 @@ export function parseNdbc(text) {
 export function parseCoops(json) {
   if (json?.error) throw new Error(json.error.message || 'CO-OPS error');
   const list = Array.isArray(json?.predictions) ? json.predictions : [];
-  return list.map((p) => ({
-    time: `${String(p?.t).replace(' ', 'T')}:00Z`,
-    type: p?.type === 'H' ? 'H' : 'L',
-    heightM: +Number(p?.v).toFixed(3),
-  })).filter((p) => Number.isFinite(p.heightM) && /^\d{4}-\d\d-\d\dT\d\d:\d\d:00Z$/.test(p.time));
+  return list.map((p) => {
+    const v = p?.v;
+    const heightM = (typeof v === 'number' || (typeof v === 'string' && v.trim() !== '')) ? +Number(v).toFixed(3) : NaN;
+    return {
+      time: `${String(p?.t).replace(' ', 'T')}:00Z`,
+      type: p?.type === 'H' ? 'H' : 'L',
+      heightM,
+    };
+  }).filter((p) => Number.isFinite(p.heightM) && /^\d{4}-\d\d-\d\dT\d\d:\d\d:00Z$/.test(p.time));
 }
 
 // ---------- harmonic tides ----------
